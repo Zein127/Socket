@@ -1,0 +1,54 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003" ToolsVersion="4.0">
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <SchemaVersion>2.0</SchemaVersion>
+    <ProjectGuid>1653fdc7-77ea-4bbc-8208-7df07a80a5d9</ProjectGuid>
+    <ProjectHome>.</ProjectHome>
+    <StartupFile>Hybrid_FTP_Project.py</StartupFile>
+    <SearchPath>
+    </SearchPath>
+    <WorkingDirectory>.</WorkingDirectory>
+    <OutputPath>.</OutputPath>
+    <Name>Hybrid FTP Project</Name>
+    <RootNamespace>Hybrid FTP Project</RootNamespace>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)' == 'Debug' ">
+    <DebugSymbols>true</DebugSymbols>
+    <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)' == 'Release' ">
+    <DebugSymbols>true</DebugSymbols>
+    <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="client\ftp_client.py" />
+    <Compile Include="common\protocol_common.py" />
+    <Compile Include="common\_init_.py" />
+    <Compile Include="Hybrid_FTP_Project.py" />
+    <Compile Include="server\ftp_server.py" />
+  </ItemGroup>
+  <ItemGroup>
+    <Folder Include="client\client_storage\" />
+    <Folder Include="common\" />
+    <Folder Include="client\" />
+    <Folder Include="docs\" />
+    <Folder Include="server\" />
+    <Folder Include="server\server_storage\" />
+    <Folder Include="server\server_storage\sub_folder\" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="client\client_storage\Note.txt" />
+    <Content Include="docs\Note.txt" />
+    <Content Include="server\server_storage\Note.txt" />
+    <Content Include="server\server_storage\sub_folder\Note.txt" />
+  </ItemGroup>
+  <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
+  <!-- Uncomment the CoreCompile target to enable the Build command in
+       Visual Studio and specify your pre- and post-build commands in
+       the BeforeBuild and AfterBuild targets below. -->
+  <!--<Target Name="CoreCompile" />-->
+  <Target Name="BeforeBuild">
+  </Target>
+  <Target Name="AfterBuild">
+  </Target>
+</Project>

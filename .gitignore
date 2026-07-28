@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Chặn thư mục tạm của Visual Studio
+.vs/
+*.vsidx
+*.suo
+*.user

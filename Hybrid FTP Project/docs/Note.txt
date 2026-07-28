@@ -1,0 +1,7 @@
+├── docs/                           # [BÁO CÁO & SƠ ĐỒ] (Bắt buộc theo yêu cầu đồ án)
+│   ├── Technical_Report.docx       # File báo cáo kỹ thuật 7 phần
+│   ├── GenAI_Usage_Log.docx        # Phụ lục Bắt buộc: Nhật ký dùng AI (Prompts, Raw Output, Sửa lỗi)
+│   └── diagrams/                   # Thư mục chứa sơ đồ
+│       ├── sequence_diagram.png    # Sơ đồ tương tác TCP/UDP
+│       ├── server_flowchart.png    # Sơ đồ đa luồng Server
+│       └── rdt_state_machine.png   # Máy trạng thái RDT UDP
