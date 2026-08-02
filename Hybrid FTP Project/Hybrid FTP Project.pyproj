@@ -26,12 +26,14 @@
     <Compile Include="common\_init_.py" />
     <Compile Include="Hybrid_FTP_Project.py" />
     <Compile Include="server\ftp_server.py" />
+    <Compile Include="UDPHeader\rdt_protocol.py" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="client\client_storage\" />
     <Folder Include="common\" />
     <Folder Include="client\" />
     <Folder Include="docs\" />
+    <Folder Include="UDPHeader\" />
     <Folder Include="server\" />
     <Folder Include="server\server_storage\" />
     <Folder Include="server\server_storage\sub_folder\" />
