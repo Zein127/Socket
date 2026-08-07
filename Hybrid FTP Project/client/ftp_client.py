@@ -2,7 +2,7 @@ import socket
 import os
 import threading
 import sys
-
+import UDPHeader.rdt_protocol
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from common.protocol_common import *
 
@@ -61,14 +61,23 @@ class HybridFTPClient:
     # KHUNG RDT UDP DÀNH CHO THÀNH VIÊN B (Giống hệt bên Server)
     # ==========================================================
     def receive_file_udp_rdt(self, save_filename):
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         # TODO: Viết thuật toán nhận file Stop-and-wait (Lắng nghe tại UDP_DATA_PORT)
         # Các bước hoàn toàn tương tự hàm receive_file_udp_rdt của Server.
-        pass
+        udp_sock.bind((self.host, UDP_DATA_PORT))
+
+        UDPHeader.rdt_protocol.rdt_receive(udp_sock, save_filename)
+        udp_sock.close()
 
     def send_file_udp_rdt(self, filename, target_ip, target_port):
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         # TODO: Viết thuật toán gửi file Stop-and-wait (Gửi tới target_ip, target_port)
         # Các bước hoàn toàn tương tự hàm send_file_udp_rdt của Server.
-        pass
+        udp_sock.bind((self.host, UDP_DATA_PORT))
+
+        UDPHeader.rdt_protocol.rdt_send(udp_sock, filename, (target_ip, target_port))
+
+        udp_sock.close()
 
 if __name__ == "__main__":
     client = HybridFTPClient()

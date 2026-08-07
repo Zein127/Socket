@@ -59,6 +59,18 @@ class UDPCustomHeader:
         )
 
 
+def calculate_checksum(data: bytes) -> int:
+    """Hàm tính checksum để kiểm tra lỗi gói tin (Đã code sẵn)"""
+    if len(data) % 2 == 1:
+        data += b'\x00'
+    checksum = 0
+    for i in range(0, len(data), 2):
+        word = (data[i] << 8) + data[i+1]
+        checksum += word
+        checksum = (checksum & 0xffff) + (checksum >> 16)
+    return ~checksum & 0xffff
+
+
 def rdt_send(sock, file_path, dest_addr):
     """
     Hàm gửi file tin cậy qua UDP sử dụng Stop-and-Wait.
@@ -76,7 +88,7 @@ def rdt_send(sock, file_path, dest_addr):
     # 3. Mở file ở chế độ nhị phân (rb)
 
     with open(file_path, 'rb') as f:
-        while true:
+        while True:
             chunk = f.read(1024)
 
             # Nếu không còn dữ liệu (đã đọc hết file) thì thoát vòng lặp ngoài
@@ -85,8 +97,8 @@ def rdt_send(sock, file_path, dest_addr):
 
             # 4. CHẾ TẠO GÓI TIN (Header + Dữ liệu)
             # Cờ flags=0 (DATA), tự động gán seq_num và độ dài của khúc dữ liệu
-
-            header = UDPCustomHeader(flags=0, seq_num=seq_num, payload_length=len(chunk))
+            checksum_value = calculate_checksum(chunk)
+            header = UDPCustomHeader(flags=0, seq_num=seq_num, payload_length=len(chunk), checksum=checksum_value)
 
             # Gộp Header (đã ép thành byte) và Dữ liệu file thành 1 cục hoàn chỉnh
 
@@ -97,7 +109,7 @@ def rdt_send(sock, file_path, dest_addr):
             while not ack_received:
                 try:
                     # Bóp cò: Bắn gói tin qua mạng
-                    sock.sento(packet, dest_addr)
+                    sock.sendto(packet, dest_addr)
 
                     # Chờ nhận phản hồi ACK từ bên kia (Lệnh này sẽ bị kẹt lại chờ)
                     # Nếu quá 2 giây không nhận được, nó lập tức văng xuống khối "except"
@@ -150,8 +162,13 @@ def rdt_receive(sock, save_path):
             header_bytes = raw_packet[:UDPCustomHeader.HEADER_SIZE]
             payload = raw_packet[UDPCustomHeader.HEADER_SIZE:]
             
-            received_header = UDPCustomHeader.unpack(header_bytes)
+            # Tính toán checksum cho phần dữ liệu
+            calculated_checksum = calculate_checksum(payload)
             
+            received_header = UDPCustomHeader.unpack(header_bytes)
+            if received_header.checksum != calculated_checksum:
+                print(f"Phát hiện lỗi Checksum ở gói số {received_header.seq_num}. Bỏ qua gói này.")
+                continue  # Bỏ qua gói tin bị lỗi
             # --- KIỂM TRA TÍN HIỆU KẾT THÚC (FIN) ---
             # Nếu bên gửi báo hết file (Giả sử quy ước cờ flags = 2 là FIN)
             if received_header.flags == 2:
