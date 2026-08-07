@@ -1,1 +1,0 @@
-Thư mục để test lệnh CWD/PWD
