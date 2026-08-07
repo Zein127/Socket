@@ -2,7 +2,6 @@ import socket
 import os
 import threading
 import sys
-import common.rdt_protocol
 
 # Tìm thư mục cha (Root Folder) và thêm vào hệ thống tìm kiếm của Python
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -13,6 +12,8 @@ class HybridFTPClient:
         self.host = host
         self.port = port
         self.tcp_sock = None
+        self.data_ip = host
+        self.data_port = UDP_DATA_PORT
 
     def connect(self):
         """
@@ -41,40 +42,156 @@ class HybridFTPClient:
 
                 parts = user_input.split(" ", 1)
                 cmd = parts[0].upper()
+                arg = parts[1] if len(parts) > 1 else ""
                 
-                # --- XỬ LÝ LỆNH ĐẶC BIỆT (Download/Upload cần kích hoạt UDP) ---
+                # --- XỬ LÝ LỆNH ĐẶC BIỆT (Download/Upload truyền file dữ liệu qua UDP RDT) ---
                 if cmd == "RETR":
-                    filename = parts[1] if len(parts) > 1 else ""
-                    # TODO: 
-                    # 1. Tạo 1 thread gọi hàm self.receive_file_udp_rdt(filename) để nó lắng nghe ngầm
-                    # 2. Mới bắt đầu gửi lệnh RETR filename qua TCP cho server
-                    # 3. Chờ thread nhận UDP chạy xong
-                    pass
+                    """
+                    CƠ CHẾ CLIENT DOWNLOAD (RETR):
+                    1. Mở 1 Thread chạy ngầm `receive_file_udp_rdt()` để lắng nghe sẵn sàng nhận file qua UDP.
+                    2. Gửi lệnh TCP "RETR <filename>" sang Server.
+                    3. Đợi nhận phản hồi TCP 150 từ Server ("Opening Data Connection").
+                    4. Chờ Thread nhận UDP RDT chạy xong (join).
+                    5. Nhận phản hồi TCP 226 cuối cùng từ Server ("Transfer complete").
+                    """
+                    if not arg:
+                        print("[LỖI] Cần chỉ định tên file cần tải: RETR <filename>")
+                        continue
+
+                    # 1. Mở Thread nhận UDP ở Client trước khi gửi lệnh sang Server
+                    listen_port = self.data_port if self.data_port else UDP_DATA_PORT
+                    recv_thread = threading.Thread(target=self.receive_file_udp_rdt, args=(arg, listen_port))
+                    recv_thread.start()
+
+                    # 2. Gửi lệnh RETR qua TCP cho Server
+                    formatted_cmd = user_input + "\r\n"
+                    self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
+
+                    # 3. Nhận phản hồi TCP mã 150 "Opening Data Connection"
+                    resp1 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                    print(f"[SERVER]: {resp1}")
+
+                    if resp1.startswith("150"):
+                        # 4. Chờ thread nhận UDP chạy hoàn tất
+                        recv_thread.join()
+                        # 5. Nhận phản hồi TCP mã 226 "Transfer complete"
+                        resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                        print(f"[SERVER]: {resp2}")
+                    else:
+                        recv_thread.join()
+                    continue
+
+                elif cmd in ["STOR", "APPE"]:
+                    """
+                    CƠ CHẾ CLIENT UPLOAD / APPEND (STOR / APPE):
+                    1. Kiểm tra file local tồn tại.
+                    2. Gửi lệnh TCP "STOR <filename>" hoặc "APPE <filename>" sang Server.
+                    3. Nhận phản hồi TCP mã 150 từ Server báo sẵn sàng nhận.
+                    4. Client gọi `send_file_udp_rdt()` để đẩy các khối dữ liệu qua UDP RDT Stop-and-Wait sang Server.
+                    5. Nhận phản hồi TCP mã 226 xác nhận hoàn tất từ Server.
+                    """
+                    if not arg:
+                        print(f"[LỖI] Cần chỉ định tên file: {cmd} <filename>")
+                        continue
+                    if not os.path.exists(arg):
+                        print(f"[LỖI] File '{arg}' không tồn tại ở thư mục client.")
+                        continue
+
+                    # 1. Gửi lệnh TCP
+                    formatted_cmd = user_input + "\r\n"
+                    self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
+
+                    # 2. Nhận TCP 150
+                    resp1 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                    print(f"[SERVER]: {resp1}")
+
+                    if resp1.startswith("150"):
+                        # 3. Đẩy dữ liệu qua UDP RDT
+                        target_host = self.data_ip if self.data_ip else self.host
+                        target_p = self.data_port if self.data_port else UDP_DATA_PORT
+                        print(f"[CLIENT UDP] Đang đẩy file '{arg}' tới Server {target_host}:{target_p}...")
+                        self.send_file_udp_rdt(arg, target_host, target_p)
+
+                        # 4. Nhận TCP 226
+                        resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                        print(f"[SERVER]: {resp2}")
+                    continue
+
+                elif cmd == "STOU":
+                    """
+                    CƠ CHẾ CLIENT STORE UNIQUE (STOU):
+                    - Gửi lệnh STOU qua TCP sang Server.
+                    - Server phản hồi mã 150 kèm theo tên file độc nhất tự sinh.
+                    - Client đẩy nội dung file local qua UDP RDT sang Server.
+                    """
+                    filename = arg if arg else "sample.txt"
+                    if not os.path.exists(filename):
+                        print(f"[LỖI] File '{filename}' không tồn tại ở local để tải lên bằng STOU.")
+                        continue
+
+                    # 1. Gửi lệnh STOU qua TCP
+                    formatted_cmd = user_input + "\r\n"
+                    self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
+
+                    # 2. Nhận TCP 150 (chứa tên file ngẫu nhiên Server báo về)
+                    resp1 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                    print(f"[SERVER]: {resp1}")
+
+                    if resp1.startswith("150"):
+                        # 3. Đẩy dữ liệu file qua UDP RDT
+                        target_host = self.data_ip if self.data_ip else self.host
+                        target_p = self.data_port if self.data_port else UDP_DATA_PORT
+                        print(f"[CLIENT UDP] Đang đẩy file '{filename}' tới Server {target_host}:{target_p}...")
+                        self.send_file_udp_rdt(filename, target_host, target_p)
+
+                        # 4. Nhận TCP 226
+                        resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                        print(f"[SERVER]: {resp2}")
+                    continue
                 
-                elif cmd == "STOR":
-                    filename = parts[1] if len(parts) > 1 else ""
-                    # TODO:
-                    # 1. Gửi lệnh STOR filename qua TCP cho server
-                    # 2. Gọi hàm self.send_file_udp_rdt(filename, Server_IP, UDP_DATA_PORT) để đẩy file đi
-                    pass
-                
-                # --- CÁC LỆNH BÌNH THƯỜNG KHÁC (USER, PASS, NOOP, QUIT, PWD,...) ---
-                # BƯỚC 1: Đóng gói lệnh bằng cách cộng thêm "\r\n" theo chuẩn RFC 959 và chuyển thành Byte
+                # --- CÁC LỆNH BÌNH THƯỜNG KHÁC (USER, PASS, PASV, PORT, NOOP, QUIT, PWD,...) ---
                 formatted_cmd = user_input + "\r\n"
                 self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
                 
-                # BƯỚC 2: Dừng chờ nhận phản hồi từ Server (Tối đa 4096 bytes)
                 response = self.tcp_sock.recv(4096).decode('utf-8').strip()
-                
-                # Bắt lỗi: Nếu response rỗng nghĩa là Server đã ngắt kết nối Socket
                 if not response:
                     print("[LỖI] Server đã ngắt kết nối đột ngột.")
                     break
                     
-                # BƯỚC 3: In phản hồi mã 3 chữ số của Server ra màn hình
                 print(f"[SERVER]: {response}")
 
-                # BƯỚC 4: Nếu người dùng gõ QUIT và Server đã chào tạm biệt (Mã 221), ta thoát vòng lặp
+                # --- BÓC TÁCH IP & CỔNG DỮ LIỆU TỰ ĐỘNG KHI GÕ PASV HOẶC PORT ---
+                if cmd == "PASV" and response.startswith("227"):
+                    """
+                    TỰ ĐỘNG BÓC TÁCH PORT DỮ LIỆU TỪ PASV:
+                    Khi Server trả về: 227 Entering Passive Mode (127,0,0,1,39,16)
+                    Client tự bóc 127.0.0.1 và tính Port = 39*256 + 16 = 10000 để gửi file UDP sau đó.
+                    """
+                    try:
+                        pasv_str = response[response.find("(")+1 : response.find(")")]
+                        pasv_parts = pasv_str.split(",")
+                        if len(pasv_parts) == 6:
+                            self.data_ip = f"{pasv_parts[0]}.{pasv_parts[1]}.{pasv_parts[2]}.{pasv_parts[3]}"
+                            self.data_port = int(pasv_parts[4]) * 256 + int(pasv_parts[5])
+                            print(f"[CLIENT LOG] Đã lưu thông tin Kênh Passive Data Target: {self.data_ip}:{self.data_port}")
+                    except Exception as e:
+                        print(f"[CLIENT LOG LỖI PARSE PASV] {e}")
+
+                elif cmd == "PORT" and response.startswith("200"):
+                    """
+                    TỰ ĐỘNG BÓC TÁCH PORT DỮ LIỆU TỪ PORT:
+                    Lưu thông tin cổng dữ liệu Active Mode khi người dùng gõ lệnh PORT.
+                    """
+                    try:
+                        port_parts = arg.split(",")
+                        if len(port_parts) == 6:
+                            self.data_ip = f"{port_parts[0]}.{port_parts[1]}.{port_parts[2]}.{port_parts[3]}"
+                            self.data_port = int(port_parts[4]) * 256 + int(port_parts[5])
+                            print(f"[CLIENT LOG] Đã lưu thông tin Kênh Active Data Target: {self.data_ip}:{self.data_port}")
+                    except Exception as e:
+                        print(f"[CLIENT LOG LỖI PARSE PORT] {e}")
+
+                # BƯỚC 5: Nếu người dùng gõ QUIT và Server đã chào tạm biệt (Mã 221), ta thoát vòng lặp
                 if cmd == "QUIT":
                     print("Đã ngắt kết nối khỏi Server an toàn.")
                     break
@@ -83,42 +200,39 @@ class HybridFTPClient:
                 print(f"[LỖI] Mất kết nối tới Server: {e}")
                 break
                 
-        # BƯỚC 5: Đóng Socket an toàn khi thoát khỏi vòng lặp
+        # BƯỚC 6: Đóng Socket an toàn khi thoát khỏi vòng lặp
         if self.tcp_sock:
             self.tcp_sock.close()
 
     # ==========================================================
     # KHUNG RDT UDP DÀNH CHO THÀNH VIÊN B (Giống hệt bên Server)
     # ==========================================================
-    def receive_file_udp_rdt(self, save_filename):
+    def receive_file_udp_rdt(self, save_filename, listen_port=UDP_DATA_PORT):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # TODO: Viết thuật toán nhận file Stop-and-wait (Lắng nghe tại UDP_DATA_PORT)
-        # Các bước hoàn toàn tương tự hàm receive_file_udp_rdt của Server.
-        udp_sock.bind((self.host, UDP_DATA_PORT))
-
-        common.rdt_protocol.rdt_receive(udp_sock, save_filename)
-        udp_sock.close()
+        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            udp_sock.bind((self.host, listen_port))
+            rdt_receive(udp_sock, save_filename)
+        except Exception as e:
+            print(f"[LỖI CLIENT UDP RECEIVE] {e}")
+        finally:
+            udp_sock.close()
 
     def send_file_udp_rdt(self, filename, target_ip, target_port):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # TODO: Viết thuật toán gửi file Stop-and-wait (Gửi tới target_ip, target_port)
-        # Các bước hoàn toàn tương tự hàm send_file_udp_rdt của Server.
-        udp_sock.bind((self.host, UDP_DATA_PORT))
-
-        common.rdt_protocol.rdt_send(udp_sock, filename, (target_ip, target_port))
-
-        udp_sock.close()
+        try:
+            rdt_send(udp_sock, filename, (target_ip, target_port))
+        except Exception as e:
+            print(f"[LỖI CLIENT UDP SEND] {e}")
+        finally:
+            udp_sock.close()
 
 if __name__ == "__main__":
-    # Cho phép người dùng nhập IP Server, 
-    # nếu ấn Enter sẽ lấy mặc định trong protocol_common
-    #KHI NÀO TEST TRÊN 2 MÁY CÙNG MẠNG THÌ MỞ CÁI NÀY RA
-    #server_ip = input(
-    #    f"Nhập IP Server (Nhấn Enter để dùng mặc định {DEFAULT_HOST}): "
-    #).strip()
-    #if not server_ip:
-    #    server_ip = DEFAULT_HOST
-    #client = HybridFTPClient(host=server_ip)
+    # Tự động chuyển thư mục làm việc của Client về client_storage
+    storage_dir = os.path.join(os.path.dirname(__file__), "client_storage")
+    if os.path.exists(storage_dir):
+        os.chdir(storage_dir)
+        print(f"[CLIENT LOG] Đã thiết lập thư mục làm việc về: {os.getcwd()}")
 
     client = HybridFTPClient()
     client.connect()

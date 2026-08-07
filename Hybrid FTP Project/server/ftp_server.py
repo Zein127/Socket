@@ -4,7 +4,6 @@ import os
 import time
 import hashlib
 import sys
-import common.rdt_protocol
 import random
 import stat
 
@@ -355,82 +354,156 @@ class HybridFTPServer:
                         else:
                             client_sock.sendall(b"504 Command not implemented for that parameter.\r\n")
 
-                elif cmd == "PORT": #PORT h1,h2,h3,h4,p1,p2 (Active Mode)
-                    # Client yêu cầu Server: "Khi nào truyền file, hãy bắn Data về IP và Port này nhé!"
-                    # TODO: Gửi "200 PORT command successful.\r\n"
+                elif cmd == "PORT": # PORT h1,h2,h3,h4,p1,p2 (Cấu hình Active Mode)
+                    """
+                    CƠ CHẾ ACTIVE MODE (CHỦ ĐỘNG):
+                    - Client chủ động mở 1 port UDP ở phía Client và thông báo cho Server thông qua chuỗi: PORT h1,h2,h3,h4,p1,p2
+                    - Server bóc tách:
+                      + 4 số đầu: IP của Client (h1.h2.h3.h4)
+                      + 2 số cuối: Cổng UDP của Client = (p1 * 256) + p2
+                    - Khi nào truyền file (RETR), Server sẽ chủ động tạo Socket UDP và bắn dữ liệu về IP:Port này của Client.
+                    """
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     elif not arg:
                         client_sock.sendall(b"501 Syntax error: Missing parameters.\r\n")
                     else:
                         try:
-                            # LOGIC: Bóc tách chuỗi "192,168,1,10,35,40"
                             parts = arg.split(',')
                             if len(parts) == 6:
-                                # 4 số đầu ghép lại thành chuỗi IP
                                 data_ip = f"{parts[0]}.{parts[1]}.{parts[2]}.{parts[3]}"
-                                # 2 số cuối tính ra Port = (p1 * 256) + p2
                                 data_port = (int(parts[4]) * 256) + int(parts[5])
-                                
-                                # Lưu trạng thái là đang dùng ACTIVE MODE
                                 data_connection_mode = "ACTIVE"
                                 
-                                print(f"[LOG] Active Mode được kích hoạt. Data Target: {data_ip}:{data_port}")
+                                print(f"[SERVER LOG] Active Mode được kích hoạt. Mục tiêu truyền dữ liệu UDP: {data_ip}:{data_port}")
                                 client_sock.sendall(b"200 PORT command successful.\r\n")
                             else:
                                 client_sock.sendall(b"501 Syntax error: Invalid PORT format.\r\n")
                         except ValueError:
                             client_sock.sendall(b"501 Syntax error: Parameters must be numbers.\r\n")
 
-                elif cmd == "PASV":
-                    # TODO: Tính toán Port thụ động. Ví dụ UDP_DATA_PORT = 9000.
+                elif cmd == "PASV": # PASV (Cấu hình Passive Mode)
+                    """
+                    CƠ CHẾ PASSIVE MODE (BỊ ĐỘNG):
+                    - Client yêu cầu Server tự mở 1 port UDP lắng nghe dữ liệu ở phía Server.
+                    - Server chọn 1 port ngẫu nhiên (ví dụ 10000-65000) và mở UDP Socket lắng nghe tại đây.
+                    - Server trả về mã 227 dạng: 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)
+                    - Client sẽ nhận thông số này và truyền file trực tiếp tới IP:Port thụ động của Server.
+                    """
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     else:
-                        # LOGIC: Cấu hình Server sang trạng thái Bị động
                         data_connection_mode = "PASSIVE"
-
-                        # LOGIC 2: Sinh một Port ngẫu nhiên chưa ai dùng (từ 10000 đến 65000)
                         random_port = random.randint(10000, 65000)
                         
-                        # Set IP là IP của Server hiện tại, Port là cổng UDP khai báo trong common
                         data_ip = self.host
-                        #data_port = UDP_DATA_PORT # Ví dụ: 9000 (ch chắc nên ch bỏ)
                         data_port = random_port
                         
-                        # Chuyển đổi định dạng để gửi về Client
+                        # Chuyển đổi IP và Port về định dạng chuẩn FTP 6 số
                         ip_parts = data_ip.replace('.', ',')
                         p1 = data_port // 256
                         p2 = data_port % 256
                         
-                        print(f"[LOG] Passive Mode được kích hoạt. Chờ Client tại: {data_ip}:{data_port}")
+                        print(f"[SERVER LOG] Passive Mode được kích hoạt. Server mở cổng UDP lắng nghe tại: {data_ip}:{data_port}")
                         client_sock.sendall(f"227 Entering Passive Mode ({ip_parts},{p1},{p2}).\r\n".encode('utf-8'))
 
-                # --- NHÓM 3: FTP SERVICE (DÙNG UDP) ---
-                elif cmd == "RETR":
-                    # TODO (Bên nhận UDP): 
-                    # 1. Gửi TCP: "150 Opening Data Connection.\r\n"
-                    # 2. Gọi hàm self.send_file_udp_rdt(arg, client_addr[0], UDP_DATA_PORT) để đẩy file đi
-                    # 3. Đẩy xong gửi TCP: "226 Transfer complete.\r\n"
-                    pass
+                # --- NHÓM 3: FTP SERVICE (TRUYỀN FILE HYBRID BẰNG UDP RDT) ---
+                elif cmd == "RETR": # RETR <filename> (Download file từ Server về Client)
+                    """
+                    QUY TRÌNH HYBRID FTP DOWNLOAD (RETR):
+                    1. Điều khiển over TCP: Server gửi mã 150 "Opening Data Connection for RETR" thông báo chuẩn bị truyền.
+                    2. Kênh Dữ liệu over UDP: Server kích hoạt `send_file_udp_rdt()` sử dụng thuật toán Stop-and-Wait RDT.
+                       - Đọc từng khối file, đóng gói Header 15 bytes, gửi gói UDP sang Client và chờ ACK.
+                    3. Kết thúc over TCP: Truyền xong file qua UDP, Server gửi tiếp mã 226 "Transfer complete" qua kênh TCP control.
+                    """
+                    if not logged_in:
+                        client_sock.sendall(b"530 Please login first.\r\n")
+                    elif not arg:
+                        client_sock.sendall(b"501 Syntax error: Missing filename.\r\n")
+                    elif not os.path.isfile(arg):
+                        client_sock.sendall(b"550 File unavailable: File not found.\r\n")
+                    else:
+                        # BƯỚC 1 (TCP): Gửi tín hiệu báo mở kênh dữ liệu
+                        client_sock.sendall(b"150 Opening Data Connection for RETR.\r\n")
+                        
+                        # XÁC ĐỊNH MỤC TIÊU UDP: Nếu Active Mode thì gửi về data_ip/data_port của Client, ngược lại gửi về cổng mặc định
+                        target_host = data_ip if (data_connection_mode == "ACTIVE" and data_ip) else client_addr[0]
+                        target_p = data_port if data_port else UDP_DATA_PORT
+                        print(f"[SERVER UDP] Bắt đầu đẩy file '{arg}' tới Client tại {target_host}:{target_p}...")
+                        
+                        # BƯỚC 2 (UDP): Gửi file tin cậy qua UDP Stop-and-Wait
+                        self.send_file_udp_rdt(arg, target_host, target_p)
+                        
+                        # BƯỚC 3 (TCP): Xác nhận hoàn tất qua kênh TCP Control
+                        client_sock.sendall(b"226 Transfer complete.\r\n")
 
-                elif cmd == "STOR":
-                    # TODO (Bên gửi UDP):
-                    # 1. Gửi TCP: "150 Opening Data Connection.\r\n"
-                    # 2. Gọi hàm self.receive_file_udp_rdt(arg) để chờ nhận file
-                    # 3. Nhận xong gửi TCP: "226 Transfer complete.\r\n"
-                    pass
+                elif cmd == "STOR": # STOR <filename> (Upload file từ Client lên Server)
+                    """
+                    QUY TRÌNH HYBRID FTP UPLOAD (STOR):
+                    1. Điều khiển over TCP: Server phản hồi mã 150 "Opening Data Connection for STOR".
+                    2. Kênh Dữ liệu over UDP: Server mở UDP socket lắng nghe bằng `receive_file_udp_rdt()`.
+                       - Nhận từng khối dữ liệu UDP RDT từ Client, kiểm tra Checksum, ghi file 'wb' và gửi ACK phản hồi.
+                    3. Kết thúc over TCP: Nhận tín hiệu FIN qua UDP xong, Server gửi lại mã 226 "Transfer complete" qua TCP.
+                    """
+                    if not logged_in:
+                        client_sock.sendall(b"530 Please login first.\r\n")
+                    elif not arg:
+                        client_sock.sendall(b"501 Syntax error: Missing filename.\r\n")
+                    else:
+                        # BƯỚC 1 (TCP)
+                        client_sock.sendall(b"150 Opening Data Connection for STOR.\r\n")
+                        listen_p = data_port if data_port else UDP_DATA_PORT
+                        print(f"[SERVER UDP] Đang lắng nghe nhận file '{arg}' ở cổng UDP {listen_p}...")
+                        
+                        # BƯỚC 2 (UDP): Nhận file tin cậy qua UDP Stop-and-Wait
+                        self.receive_file_udp_rdt(arg, listen_port=listen_p, append=False)
+                        
+                        # BƯỚC 3 (TCP)
+                        client_sock.sendall(b"226 Transfer complete.\r\n")
 
-                elif cmd == "STOU":
-                    # TODO: Giống STOR nhưng tên file tự sinh ngẫu nhiên (dùng time.time()). Báo tên file mới cho Client.
-                    pass
+                elif cmd == "STOU": # STOU (Store Unique - Upload file với tên tự sinh độc nhất)
+                    """
+                    CƠ CHẾ STOU (STORE UNIQUE):
+                    - Giống STOR nhưng Server tự động tạo ra một tên file duy nhất (dựa trên Timestamp + Random)
+                      để tránh đè lên các file đã có sẵn trên Server.
+                    - Báo tên file mới cho Client trong thông điệp TCP mã 150 & 226.
+                    """
+                    if not logged_in:
+                        client_sock.sendall(b"530 Please login first.\r\n")
+                    else:
+                        # Sinh tên file độc nhất tránh trùng lặp
+                        unique_filename = f"upload_{int(time.time())}_{random.randint(1000, 9999)}.dat"
+                        client_sock.sendall(f"150 File status okay; about to open data connection for {unique_filename}.\r\n".encode('utf-8'))
+                        
+                        listen_p = data_port if data_port else UDP_DATA_PORT
+                        print(f"[SERVER UDP] Đang lắng nghe nhận file độc nhất '{unique_filename}' ở cổng UDP {listen_p}...")
+                        self.receive_file_udp_rdt(unique_filename, listen_port=listen_p, append=False)
+                        
+                        client_sock.sendall(f"226 Transfer complete. Unique file created: {unique_filename}.\r\n".encode('utf-8'))
 
-                elif cmd == "APPE":
-                    # TODO: Giống STOR nhưng khi mở file dùng chế độ "ab" (append binary) thay vì "wb" (write binary)
-                    pass
+                elif cmd == "APPE": # APPE <filename> (Nối tiếp dữ liệu vào file có sẵn)
+                    """
+                    CƠ CHẾ APPE (APPEND FILE):
+                    - Giống STOR nhưng khi nhận dữ liệu UDP RDT, Server ghi file ở chế độ Nối Nhị Phân 'ab' (append binary)
+                      thay vì ghi đè 'wb'.
+                    - Nếu file chưa tồn tại, hệ thống tự tạo mới.
+                    """
+                    if not logged_in:
+                        client_sock.sendall(b"530 Please login first.\r\n")
+                    elif not arg:
+                        client_sock.sendall(b"501 Syntax error: Missing filename.\r\n")
+                    else:
+                        client_sock.sendall(b"150 Opening Data Connection for APPE.\r\n")
+                        listen_p = data_port if data_port else UDP_DATA_PORT
+                        print(f"[SERVER UDP] Đang lắng nghe nhận dữ liệu nối (append) vào file '{arg}' ở cổng UDP {listen_p}...")
+                        
+                        # Chạy nhận UDP RDT với flag append=True
+                        self.receive_file_udp_rdt(arg, listen_port=listen_p, append=True)
+                        
+                        client_sock.sendall(b"226 Transfer complete. Data appended.\r\n")
 
                 elif cmd == "DELE": #DELE <filename> (Xóa file khỏi Server)
-                    # TODO: Dùng os.remove(arg). Thành công "250 File deleted", lỗi "550 Not found"
+                    # Dùng os.remove(arg). Thành công "250 File deleted", lỗi "550 Not found"
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     elif not arg:
@@ -446,7 +519,7 @@ class HybridFTPServer:
                             client_sock.sendall(b"550 File not found.\r\n")
 
                 elif cmd == "RNFR": #RNFR <oldname> (rename from...)
-                    # TODO: Lưu 'arg' vào self.rename_temp. Trả về "350 File action pending."
+                    # Lưu 'arg' vào self.rename_temp. Trả về "350 File action pending."
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     elif not arg:
@@ -461,7 +534,7 @@ class HybridFTPServer:
                             client_sock.sendall(b"550 File not found.\r\n")
 
                 elif cmd == "RNTO": #RNTO <newname> (rename to ...)
-                    # TODO: Dùng os.rename(self.rename_temp, arg). Thành công trả "250 File renamed."
+                    # Dùng os.rename(self.rename_temp, arg). Thành công trả "250 File renamed."
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     elif not arg:
@@ -480,8 +553,7 @@ class HybridFTPServer:
                             self.rename_temp = None
 
                 elif cmd == "HASH": #HASH <filename> (Kiểm tra toàn vẹn file bằng MD5/SHA256)
-                    # TODO: Mở file (đọc nhị phân "rb"). Tính băm: hashlib.md5(f.read()).hexdigest(). 
-                    # Trả về: "213 <chuỗi_hash>\r\n"
+                    # Mở file (đọc nhị phân "rb"). Tính băm: hashlib.md5(f.read()).hexdigest(). Trả về: "213 <chuỗi_hash>\r\n"
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     elif not arg:
@@ -489,25 +561,26 @@ class HybridFTPServer:
                     else:
                         if os.path.isfile(arg):
                             try:
-                                # Đọc file dưới dạng nhị phân (rb) và cho chạy qua thuật toán mã hóa MD5
                                 with open(arg, "rb") as f:
                                     file_bytes = f.read()
                                     file_hash = hashlib.md5(file_bytes).hexdigest()
-                                # Trả về chuỗi băm gồm 32 ký tự
                                 client_sock.sendall(f"213 {file_hash}\r\n".encode('utf-8'))
                             except Exception:
                                 client_sock.sendall(b"450 File unavailable.\r\n")
                         else:
                             client_sock.sendall(b"550 File not found.\r\n")
 
-                elif cmd == "ABOR": #ABOR (Hủy truyền file / Reset cấu hình UDP) 
-                    # TODO: Trả về "226 ABOR successful."
+                elif cmd == "ABOR": # ABOR (Hủy truyền file / Reset cấu hình UDP Data Channel)
+                    """
+                    CƠ CHẾ ABOR (ABORT DATA CHANNEL):
+                    - Reset lại toàn bộ trạng thái kênh dữ liệu UDP (mode, IP, Port).
+                    - Đảm bảo kênh dữ liệu trở về trạng thái sạch sẽ sau khi ngắt giữa chừng.
+                    """
                     if not logged_in:
                         client_sock.sendall(b"530 Please login first.\r\n")
                     else:
-                        # Ở chặng này, ta GIẢ LẬP việc ngắt kênh bằng cách reset trạng thái Active/Passive
-                        #Cái này phải đợi bên UDP khi merge vào mới hoàn thiện được!
-                        data_mode = None
+                        # Reset hoàn toàn trạng thái kênh dữ liệu UDP Active/Passive
+                        data_connection_mode = None
                         data_ip = ""
                         data_port = 0
                         client_sock.sendall(b"226 Abort successful. Data channel state reset.\r\n")
@@ -569,35 +642,26 @@ class HybridFTPServer:
     # ==========================================================
     def send_file_udp_rdt(self, filename, target_ip, target_port):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        #udp_sock.settimeout(TIMEOUT_SEC) Trong hàm rdt_send() đã set timeout
-        
-        # TODO: Cài đặt thuật toán Stop-and-Wait RDT (Người gửi)
-        # 1. Mở file filename để đọc ("rb"). Đọc từng đoạn BUFFER_SIZE bytes.
-        # 2. Duy trì một biến seq_num = 0.
-        # 3. Vòng lặp gửi: Gọi hàm pack_udp_packet() để đóng gói chunk + seq_num.
-        # 4. Dùng udp_sock.sendto() gửi qua (target_ip, target_port).
-        # 5. Dùng udp_sock.recvfrom() chờ nhận ACK. 
-        # 6. Nếu Timeout (except socket.timeout), gửi lại (Retransmit) gói cũ.
-        # 7. Nhận đúng ACK thì seq_num += 1, đọc chunk tiếp theo.
-        # 8. Hết file thì gửi 1 gói rỗng có cờ FLAG_FIN để báo kết thúc.
-        common.rdt_protocol.rdt_send(udp_sock, filename, (target_ip, target_port))
-        udp_sock.close()
+        try:
+            rdt_send(udp_sock, filename, (target_ip, target_port))
+        finally:
+            udp_sock.close()
 
-    def receive_file_udp_rdt(self, save_filename):
+    def receive_file_udp_rdt(self, save_filename, listen_port=UDP_DATA_PORT, append=False):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp_sock.bind((self.host, UDP_DATA_PORT))
-        
-        # TODO: Cài đặt thuật toán Stop-and-Wait RDT (Người nhận)
-        # 1. Mở file save_filename để ghi ("wb").
-        # 2. Duy trì biến expected_seq = 0.
-        # 3. Vòng lặp nhận: udp_sock.recvfrom().
-        # 4. Gọi unpack_udp_packet() tháo gói. Tính lại checksum, nếu sai => bỏ qua.
-        # 5. Kiểm tra cờ FLAG_FIN, nếu có thì kết thúc, đóng file.
-        # 6. Nếu seq_num == expected_seq: Ghi payload vào file, expected_seq += 1.
-        # 7. Gửi trả ACK = seq_num về cho Client (dùng pack_udp_packet có FLAG_ACK).
-        common.rdt_protocol.rdt_receive(udp_sock, save_filename)
-        udp_sock.close()
+        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            udp_sock.bind((self.host, listen_port))
+            rdt_receive(udp_sock, save_filename, append=append)
+        finally:
+            udp_sock.close()
 
 if __name__ == "__main__":
+    # Tự động chuyển thư mục làm việc của Server về server_storage
+    storage_dir = os.path.join(os.path.dirname(__file__), "server_storage")
+    if os.path.exists(storage_dir):
+        os.chdir(storage_dir)
+        print(f"[SERVER LOG] Đã thiết lập thư mục làm việc về: {os.getcwd()}")
+
     server = HybridFTPServer()
     server.start()
