@@ -2,9 +2,9 @@ import socket
 import os
 import threading
 import sys
-import UDPHeader.rdt_protocol
+import common.rdt_protocol
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from common.protocol_common import *
+from common.rdt_protocol import *
 
 class HybridFTPClient:
     def __init__(self, host=DEFAULT_HOST, port=TCP_CONTROL_PORT):
@@ -66,7 +66,7 @@ class HybridFTPClient:
         # Các bước hoàn toàn tương tự hàm receive_file_udp_rdt của Server.
         udp_sock.bind((self.host, UDP_DATA_PORT))
 
-        UDPHeader.rdt_protocol.rdt_receive(udp_sock, save_filename)
+        common.rdt_protocol.rdt_receive(udp_sock, save_filename)
         udp_sock.close()
 
     def send_file_udp_rdt(self, filename, target_ip, target_port):
@@ -75,7 +75,7 @@ class HybridFTPClient:
         # Các bước hoàn toàn tương tự hàm send_file_udp_rdt của Server.
         udp_sock.bind((self.host, UDP_DATA_PORT))
 
-        UDPHeader.rdt_protocol.rdt_send(udp_sock, filename, (target_ip, target_port))
+        common.rdt_protocol.rdt_send(udp_sock, filename, (target_ip, target_port))
 
         udp_sock.close()
 

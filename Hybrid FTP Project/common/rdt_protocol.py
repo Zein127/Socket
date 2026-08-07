@@ -3,6 +3,15 @@ import socket
 import time
 import os
 
+# ==========================================
+# HẰNG SỐ CẤU HÌNH HỆ THỐNG
+# ==========================================
+DEFAULT_HOST = "127.0.0.1"
+TCP_CONTROL_PORT = 8080
+UDP_DATA_PORT = 9000
+BUFFER_SIZE = 1024  # Kích thước tối đa của mỗi đoạn dữ liệu (payload)
+TIMEOUT_SEC = 1.0   # Thời gian chờ phản hồi ACK (cho RDT)
+
 class UDPCustomHeader:
     """
     Lớp định nghĩa cấu trúc của UDP Custom Header cho cơ chế RDT.
