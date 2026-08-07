@@ -4,11 +4,12 @@ import os
 import time
 import hashlib
 import sys
+import common.rdt_protocol
 import random
 import stat
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from common.protocol_common import *
+from common.rdt_protocol import *
 
 
 #2. Lộ trình 4 Bước "Chinh phục 28 lệnh" (Mỗi chặng chỉ 5-7 lệnh)
@@ -568,7 +569,7 @@ class HybridFTPServer:
     # ==========================================================
     def send_file_udp_rdt(self, filename, target_ip, target_port):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp_sock.settimeout(TIMEOUT_SEC)
+        #udp_sock.settimeout(TIMEOUT_SEC) Trong hàm rdt_send() đã set timeout
         
         # TODO: Cài đặt thuật toán Stop-and-Wait RDT (Người gửi)
         # 1. Mở file filename để đọc ("rb"). Đọc từng đoạn BUFFER_SIZE bytes.
@@ -579,7 +580,7 @@ class HybridFTPServer:
         # 6. Nếu Timeout (except socket.timeout), gửi lại (Retransmit) gói cũ.
         # 7. Nhận đúng ACK thì seq_num += 1, đọc chunk tiếp theo.
         # 8. Hết file thì gửi 1 gói rỗng có cờ FLAG_FIN để báo kết thúc.
-        
+        common.rdt_protocol.rdt_send(udp_sock, filename, (target_ip, target_port))
         udp_sock.close()
 
     def receive_file_udp_rdt(self, save_filename):
@@ -594,7 +595,7 @@ class HybridFTPServer:
         # 5. Kiểm tra cờ FLAG_FIN, nếu có thì kết thúc, đóng file.
         # 6. Nếu seq_num == expected_seq: Ghi payload vào file, expected_seq += 1.
         # 7. Gửi trả ACK = seq_num về cho Client (dùng pack_udp_packet có FLAG_ACK).
-        
+        common.rdt_protocol.rdt_receive(udp_sock, save_filename)
         udp_sock.close()
 
 if __name__ == "__main__":
