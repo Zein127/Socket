@@ -80,7 +80,7 @@ class HybridFTPClient:
                     else:
                         recv_thread.join()
 
-                    local_hash = self.caculate_file_md5(arg)
+                    local_hash = calculate_file_md5(arg)
                     print(f"[*] Mã MD5 Local : {local_hash}")
 
                     # 3. Gửi lệnh yêu cầu Server cung cấp mã Hash gốc

@@ -462,7 +462,7 @@ class HybridFTPServer:
                         # BƯỚC 3 (TCP)
                         client_sock.sendall(b"226 Transfer complete.\r\n")
 
-                    local_hash = self.caculate_file_md5(arg)
+                    local_hash = calculate_file_md5(arg)
                     print(f"[*] Mã MD5 Local : {local_hash}")
 
                     self.tcp_socket.sendto(local_hash.encode(), (self.udp_ip, self.udp_port))
