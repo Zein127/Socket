@@ -6,6 +6,7 @@ import hashlib
 import sys
 import random
 import stat
+from urllib import response
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from common.rdt_protocol import *
@@ -461,6 +462,21 @@ class HybridFTPServer:
                         # BƯỚC 3 (TCP)
                         client_sock.sendall(b"226 Transfer complete.\r\n")
 
+                    local_hash = self.caculate_file_md5(arg)
+                    print(f"[*] Mã MD5 Local : {local_hash}")
+
+                    self.tcp_socket.sendto(local_hash.encode(), (self.udp_ip, self.udp_port))
+                    response = self.tcp_socket.recv(1024).decode()
+
+                    if response.startswith("213"):
+                        server_hash = response.split(" ")[1]
+                        print(f"[*] Mã MD5 Server: {server_hash}")
+                        if local_hash == server_hash:
+                            print("[*] File đã được xác minh thành công (MD5 khớp).")
+                        else:
+                            print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
+
+        
                 elif cmd == "STOU": # STOU (Store Unique - Upload file với tên tự sinh độc nhất)
                     """
                     CƠ CHẾ STOU (STORE UNIQUE):
