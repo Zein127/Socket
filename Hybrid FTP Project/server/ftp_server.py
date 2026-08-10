@@ -21,21 +21,20 @@ from common.rdt_protocol import *
 
 
 class HybridFTPServer:
-    def __init__(self, host=DEFAULT_HOST, port=TCP_CONTROL_PORT):
+    def __init__(self, host="0.0.0.0", port=TCP_CONTROL_PORT):
         self.host = host
         self.port = port
         self.rename_temp = None  # Biến tạm để lưu tên file khi dùng lệnh RNFR và RNTO
 
     def start(self):
         """
-        Khởi tạo TCP Listening Socket cho Server
+        Khởi tạo TCP Listening Socket cho Server (lắng nghe trên 0.0.0.0 để nhận cả kết nối LAN)
         """
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # SO_REUSEADDR cho phép Server khởi động lại ngay lập tức mà không bị dính lỗi "Address already in use"
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_socket.bind((self.host, self.port))
         server_socket.listen(5)
-        print(f"[SERVER] TCP Control Channel is listening on Port {self.port}...")
+        print(f"[SERVER] TCP Control Channel đang lắng nghe tại Port {self.port} (IP: All Interfaces)...")
 
         while True:
             # Dừng chờ Client kết nối tới
@@ -396,7 +395,10 @@ class HybridFTPServer:
                         data_connection_mode = "PASSIVE"
                         random_port = random.randint(10000, 65000)
                         
-                        data_ip = self.host
+                        # Lấy IP thực tế của giao diện mạng mà Client đang kết nối tới
+                        data_ip = client_sock.getsockname()[0]
+                        if data_ip == "0.0.0.0":
+                            data_ip = DEFAULT_HOST
                         data_port = random_port
                         
                         # Chuyển đổi IP và Port về định dạng chuẩn FTP 6 số

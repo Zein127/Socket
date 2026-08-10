@@ -234,7 +234,11 @@ if __name__ == "__main__":
         os.chdir(storage_dir)
         print(f"[CLIENT LOG] Đã thiết lập thư mục làm việc về: {os.getcwd()}")
 
-    client = HybridFTPClient()
+    server_ip = input(f"Nhập IP Server (Nhấn Enter để kết nối mặc định {DEFAULT_HOST}): ").strip()
+    if not server_ip:
+        server_ip = DEFAULT_HOST
+
+    client = HybridFTPClient(host=server_ip)
     client.connect()
     # Bật giao diện cho phép người dùng gõ lệnh
     client.start_cli()
