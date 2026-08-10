@@ -79,6 +79,22 @@ class HybridFTPClient:
                         print(f"[SERVER]: {resp2}")
                     else:
                         recv_thread.join()
+
+                    local_hash = self.caculate_file_md5(arg)
+                    print(f"[*] Mã MD5 Local : {local_hash}")
+
+                    # 3. Gửi lệnh yêu cầu Server cung cấp mã Hash gốc
+                    self.tcp_sock.sendall(f"MD5 {arg}\r\n".encode('utf-8'))
+
+                    response = self.tcp_sock.recv(4096).decode('utf-8').strip()
+
+                    if response.startswith("213"):
+                        server_hash = response.split(" ")[1]
+                        print(f"[*] Mã MD5 Server: {server_hash}")
+                        if local_hash == server_hash:
+                            print("[*] File đã được xác minh thành công (MD5 khớp).")
+                        else:
+                            print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
                     continue
 
                 elif cmd in ["STOR", "APPE"]:

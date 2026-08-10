@@ -2,6 +2,7 @@ import struct
 import socket
 import time
 import os
+import hashlib
 
 # ==========================================
 # HẰNG SỐ CẤU HÌNH HỆ THỐNG
@@ -256,3 +257,11 @@ def rdt_receive(sock, save_path, append=False):
 
     print("[RDT RECEIVER] Hoàn tất quá trình nhận file tin cậy!")
 
+
+def calculate_file_md5(file_path):
+    """Hàm tính toán MD5 checksum của file để xác minh tính toàn vẹn dữ liệu."""
+    md5_hash = hashlib.md5()
+    with open(file_path, "rb") as f:
+        for byte_block in iter(lambda: f.read(4096), b""):
+            md5_hash.update(byte_block)
+    return md5_hash.hexdigest()
