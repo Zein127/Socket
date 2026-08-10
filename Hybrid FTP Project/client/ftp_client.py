@@ -84,7 +84,7 @@ class HybridFTPClient:
                     print(f"[*] Mã MD5 Local : {local_hash}")
 
                     # 3. Gửi lệnh yêu cầu Server cung cấp mã Hash gốc
-                    self.tcp_sock.sendall(f"MD5 {arg}\r\n".encode('utf-8'))
+                    self.tcp_sock.sendall(f"HASH {arg}\r\n".encode('utf-8'))
 
                     response = self.tcp_sock.recv(4096).decode('utf-8').strip()
 
@@ -131,6 +131,24 @@ class HybridFTPClient:
                         # 4. Nhận TCP 226
                         resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
                         print(f"[SERVER]: {resp2}")
+
+                        # 5. Kiểm tra toàn vẹn file bằng MD5
+                        local_hash = calculate_file_md5(arg)
+                        print(f"[*] Mã MD5 Local : {local_hash}")
+
+                        # Gửi lệnh HASH qua TCP yêu cầu Server trả về hash file vừa nhận
+                        self.tcp_sock.sendall(f"HASH {arg}\r\n".encode('utf-8'))
+                        hash_response = self.tcp_sock.recv(4096).decode('utf-8').strip()
+
+                        if hash_response.startswith("213"):
+                            server_hash = hash_response.split(" ")[1]
+                            print(f"[*] Mã MD5 Server: {server_hash}")
+                            if local_hash == server_hash:
+                                print("[*] File đã được xác minh thành công (MD5 khớp).")
+                            else:
+                                print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
+                        else:
+                            print(f"[SERVER]: {hash_response}")
                     continue
 
                 elif cmd == "STOU":
@@ -227,7 +245,7 @@ class HybridFTPClient:
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            udp_sock.bind((self.host, listen_port))
+            udp_sock.bind(("", listen_port))
             rdt_receive(udp_sock, save_filename)
         except Exception as e:
             print(f"[LỖI CLIENT UDP RECEIVE] {e}")
