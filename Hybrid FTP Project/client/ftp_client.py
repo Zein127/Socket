@@ -14,6 +14,7 @@ class HybridFTPClient:
         self.tcp_sock = None
         self.data_ip = host
         self.data_port = UDP_DATA_PORT
+        self.data_connection_mode = None  # "ACTIVE" (PORT) hoặc "PASSIVE" (PASV)
 
     def connect(self):
         """
@@ -123,8 +124,16 @@ class HybridFTPClient:
 
                     if resp1.startswith("150"):
                         # 3. Đẩy dữ liệu qua UDP RDT
-                        target_host = self.data_ip if self.data_ip else self.host
-                        target_p = self.data_port if self.data_port else UDP_DATA_PORT
+                        # Active Mode: PORT chỉ định IP:Port CLIENT lắng nghe (dùng cho RETR)
+                        #   → STOR phải gửi tới SERVER IP ở port mặc định
+                        # Passive Mode: PASV chỉ định IP:Port SERVER lắng nghe
+                        #   → STOR gửi tới data_ip:data_port (IP:Port server)
+                        if self.data_connection_mode == "ACTIVE":
+                            target_host = self.host
+                            target_p = UDP_DATA_PORT
+                        else:
+                            target_host = self.data_ip if self.data_ip else self.host
+                            target_p = self.data_port if self.data_port else UDP_DATA_PORT
                         print(f"[CLIENT UDP] Đang đẩy file '{arg}' tới Server {target_host}:{target_p}...")
                         self.send_file_udp_rdt(arg, target_host, target_p)
 
@@ -207,6 +216,7 @@ class HybridFTPClient:
                         if len(pasv_parts) == 6:
                             self.data_ip = f"{pasv_parts[0]}.{pasv_parts[1]}.{pasv_parts[2]}.{pasv_parts[3]}"
                             self.data_port = int(pasv_parts[4]) * 256 + int(pasv_parts[5])
+                            self.data_connection_mode = "PASSIVE"
                             print(f"[CLIENT LOG] Đã lưu thông tin Kênh Passive Data Target: {self.data_ip}:{self.data_port}")
                     except Exception as e:
                         print(f"[CLIENT LOG LỖI PARSE PASV] {e}")
@@ -221,6 +231,7 @@ class HybridFTPClient:
                         if len(port_parts) == 6:
                             self.data_ip = f"{port_parts[0]}.{port_parts[1]}.{port_parts[2]}.{port_parts[3]}"
                             self.data_port = int(port_parts[4]) * 256 + int(port_parts[5])
+                            self.data_connection_mode = "ACTIVE"
                             print(f"[CLIENT LOG] Đã lưu thông tin Kênh Active Data Target: {self.data_ip}:{self.data_port}")
                     except Exception as e:
                         print(f"[CLIENT LOG LỖI PARSE PORT] {e}")

@@ -455,7 +455,12 @@ class HybridFTPServer:
                     else:
                         # BƯỚC 1 (TCP)
                         client_sock.sendall(b"150 Opening Data Connection for STOR.\r\n")
-                        listen_p = data_port if data_port else UDP_DATA_PORT
+                        # Active Mode: data_port là port CLIENT lắng nghe (RETR) → Server listen port mặc định
+                        # Passive Mode: data_port là port SERVER đã mở → Server listen port đó
+                        if data_connection_mode == "ACTIVE":
+                            listen_p = UDP_DATA_PORT
+                        else:
+                            listen_p = data_port if data_port else UDP_DATA_PORT
                         print(f"[SERVER UDP] Đang lắng nghe nhận file '{arg}' ở cổng UDP {listen_p}...")
                         
                         # BƯỚC 2 (UDP): Nhận file tin cậy qua UDP Stop-and-Wait
@@ -479,7 +484,10 @@ class HybridFTPServer:
                         unique_filename = f"upload_{int(time.time())}_{random.randint(1000, 9999)}.dat"
                         client_sock.sendall(f"150 File status okay; about to open data connection for {unique_filename}.\r\n".encode('utf-8'))
                         
-                        listen_p = data_port if data_port else UDP_DATA_PORT
+                        if data_connection_mode == "ACTIVE":
+                            listen_p = UDP_DATA_PORT
+                        else:
+                            listen_p = data_port if data_port else UDP_DATA_PORT
                         print(f"[SERVER UDP] Đang lắng nghe nhận file độc nhất '{unique_filename}' ở cổng UDP {listen_p}...")
                         self.receive_file_udp_rdt(unique_filename, listen_port=listen_p, append=False)
                         
@@ -498,7 +506,10 @@ class HybridFTPServer:
                         client_sock.sendall(b"501 Syntax error: Missing filename.\r\n")
                     else:
                         client_sock.sendall(b"150 Opening Data Connection for APPE.\r\n")
-                        listen_p = data_port if data_port else UDP_DATA_PORT
+                        if data_connection_mode == "ACTIVE":
+                            listen_p = UDP_DATA_PORT
+                        else:
+                            listen_p = data_port if data_port else UDP_DATA_PORT
                         print(f"[SERVER UDP] Đang lắng nghe nhận dữ liệu nối (append) vào file '{arg}' ở cổng UDP {listen_p}...")
                         
                         # Chạy nhận UDP RDT với flag append=True
