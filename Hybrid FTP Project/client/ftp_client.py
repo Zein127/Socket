@@ -257,7 +257,7 @@ class HybridFTPClient:
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             udp_sock.bind(("", listen_port))
-            rdt_receive(udp_sock, save_filename)
+            rdt_receive(udp_sock, save_filename, role="CLIENT")
         except Exception as e:
             print(f"[LỖI CLIENT UDP RECEIVE] {e}")
         finally:
@@ -266,7 +266,7 @@ class HybridFTPClient:
     def send_file_udp_rdt(self, filename, target_ip, target_port):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            rdt_send(udp_sock, filename, (target_ip, target_port))
+            rdt_send(udp_sock, filename, (target_ip, target_port), role="CLIENT")
         except Exception as e:
             print(f"[LỖI CLIENT UDP SEND] {e}")
         finally:

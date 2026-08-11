@@ -658,7 +658,7 @@ class HybridFTPServer:
     def send_file_udp_rdt(self, filename, target_ip, target_port):
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            rdt_send(udp_sock, filename, (target_ip, target_port))
+            rdt_send(udp_sock, filename, (target_ip, target_port), role="SERVER")
         finally:
             udp_sock.close()
 
@@ -667,7 +667,7 @@ class HybridFTPServer:
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             udp_sock.bind((self.host, listen_port))
-            rdt_receive(udp_sock, save_filename, append=append)
+            rdt_receive(udp_sock, save_filename, append=append, role="SERVER")
         finally:
             udp_sock.close()
 
