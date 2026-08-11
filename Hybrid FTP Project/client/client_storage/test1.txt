@@ -1,0 +1,8 @@
+Xin chao HCMUS! Day la file test Upload/Download FTP tin cay qua UDP RDT Stop-and-Wait.
+Line 2: Socket Programming Hybrid FTP Project 2026.
+Line 3: Clean, robust, verified implementation.
+Xin chao HCMUS! Day la file test Upload/Download FTP tin cay qua UDP RDT Stop-and-Wait.
+Line 2: Socket Programming Hybrid FTP Project 2026.
+Line 3: Clean, robust, verified implementation.
+
+Hello Server!
