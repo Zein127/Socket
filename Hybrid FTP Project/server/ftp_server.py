@@ -9,7 +9,7 @@ import stat
 from urllib import response
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from common.rdt_protocol import *
+from common.protocol_common import *
 
 
 #2. Lộ trình 4 Bước "Chinh phục 28 lệnh" (Mỗi chặng chỉ 5-7 lệnh)
