@@ -107,7 +107,7 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
     # Nếu lệnh recvfrom() đứng đợi quá 2 giây không nhận được ACK, socket sẽ văng lỗi socket.timeout
     sock.settimeout(2.0)
 
-    seq_num = 0 # Bắt đầu đánh số thứ tự gói tin từ 0
+    seq_num = 0 # Bắt đầu đánh số byte từ 0
 
     # 3. Mở file ở chế độ đọc nhị phân (rb)
     with open(file_path, 'rb') as f:
@@ -118,22 +118,23 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
             if not chunk:
                 break
 
+            payload_len = len(chunk)
             # 4. CHẾ TẠO GÓI TIN DATA (Header 15 bytes + Dữ liệu file 1024 bytes)
-            # Cờ flags=0 (DATA), gán seq_num hiện tại và checksum của dữ liệu
             checksum_value = calculate_checksum(chunk)
-            header = UDPCustomHeader(flags=0, seq_num=seq_num, payload_length=len(chunk), checksum=checksum_value)
+            header = UDPCustomHeader(flags=0, seq_num=seq_num, payload_length=payload_len, checksum=checksum_value)
 
             # Gộp Header (bytes) và Payload thành gói packet hoàn chỉnh gửi qua mạng
             packet = header.pack() + chunk
 
             ack_received = False
+            expected_ack = seq_num + payload_len
 
             # VÒNG LẶP STOP-AND-WAIT: Gửi gói và dừng chờ ACK
             while not ack_received:
                 try:
                     # Bóp cò: Bắn gói tin UDP sang địa chỉ nhận (dest_addr)
                     sock.sendto(packet, dest_addr)
-                    print(f"[{role}] Sending Seq: {seq_num}, {len(chunk)} bytes")
+                    print(f"[{role}] Sending Seq: {seq_num}, {payload_len} bytes")
 
                     # Đứng chờ phản hồi ACK từ bên nhận
                     raw_ack_packet, _ = sock.recvfrom(1024)
@@ -143,19 +144,19 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
                         header_bytes = raw_ack_packet[:UDPCustomHeader.HEADER_SIZE]
                         ack_header = UDPCustomHeader.unpack(header_bytes)
                         
-                        # XÁC NHẬN ACK CHUẨN: Cờ là ACK (flags=1) VÀ ack_num khớp đúng với seq_num đang gửi
-                        if ack_header.flags == 1 and ack_header.ack_num == seq_num:
-                            print(f"[{role}] Receiving ACK: {seq_num}")
+                        # XÁC NHẬN ACK CHUẨN: Cờ là ACK (flags=1) VÀ ack_num khớp đúng với expected_ack
+                        if ack_header.flags == 1 and ack_header.ack_num == expected_ack:
+                            print(f"[{role}] Receiving ACK: {ack_header.ack_num}")
                             ack_received = True  # Nhận ACK thành công -> Thoát vòng lặp retry
                         else:
-                            print(f"[{role}] Invalid ACK (expected: {seq_num}). Retrying...")
+                            print(f"[{role}] Invalid ACK (expected: {expected_ack}, got: {ack_header.ack_num}). Retrying...")
                             
                 except socket.timeout:
                     # KÍCH HOẠT CƠ CHẾ LẶP TRUYỀN LẠI (RETRANSMISSION ON TIMEOUT)
                     print(f"[{role}] Timeout! Retransmit Seq: {seq_num}")
             
             # [LƯU Ý LOGIC] CHỈ TĂNG seq_num SAU KHI ĐÃ XÁC NHẬN ACK THÀNH CÔNG CHO GÓI NÀY!
-            seq_num += 1
+            seq_num += payload_len
 
     # === GIAO THỨC KẾT THÚC TRUYỀN (FIN HANDSHAKE) ===
     print(f"[{role}] Sending FIN...")
@@ -196,13 +197,13 @@ def rdt_receive(sock, save_path, append=False, role="RECEIVER"):
          Nếu sai Checksum -> Phát hiện gói bị lỗi trên đường truyền -> Bỏ qua.
        - Kiểm tra Cờ FIN (`flags == 2`): Nếu là FIN -> Gửi ACK đáp lễ rồi đóng file thoát lặp.
        - Kiểm tra Số Sequence (`seq_num == expected_seq_num`):
-         + Nếu KHỚP: Ghi payload vào ổ cứng (`f.write`), tăng `expected_seq_num += 1`.
+         + Nếu KHỚP: Ghi payload vào ổ cứng (`f.write`), tăng `expected_seq_num += len(payload)`.
          + Nếu TRÙNG LẶP (`seq_num < expected_seq_num`): Bỏ qua không ghi trùng vào file.
-       - Dù gói đúng hay gói trùng, LUÔN LUÔN gửi trả ACK (`ack_num = seq_num`) về cho bên gửi.
+       - LUÔN LUÔN gửi trả ACK (`ack_num = expected_seq_num`) về cho bên gửi.
     3. Hỗ trợ 2 chế độ ghi file: `append=False` (ghi mới 'wb' cho STOR/RETR) và `append=True` (ghi nối 'ab' cho APPE).
     ========================================================================================
     """
-    expected_seq_num = 0  # Luôn mong đợi gói số 0 đầu tiên
+    expected_seq_num = 0  # Luôn mong đợi byte 0 đầu tiên
     
     mode_str = 'ab' if append else 'wb'
     print(f"[{role}] Listening for file: {save_path} (mode: {mode_str})")
@@ -247,15 +248,15 @@ def rdt_receive(sock, save_path, append=False, role="RECEIVER"):
                 # Đúng gói mong đợi -> Ghi dữ liệu vào đĩa
                 f.write(payload)
                 print(f"[{role}] Receiving Seq: {expected_seq_num}, {len(payload)} bytes")
-                expected_seq_num += 1
+                expected_seq_num += len(payload)
             else:
                 # Gói trùng lặp (do ACK trước đó gửi đi bị mất trên đường truyền khiến sender gửi lại)
                 print(f"[{role}] Duplicate Seq: {received_header.seq_num}. Skipped.")
             
-            # LUÔN PHẢI GỬI ACK TRẢ VỀ CHO BÊN GỬI DÙ LÀ GÓI ĐÚNG HAY GÓI TRÙNG
-            ack_header = UDPCustomHeader(flags=1, ack_num=received_header.seq_num)
+            # LUÔN PHẢI GỬI ACK TRẢ VỀ CHO BÊN GỬI (Gửi expected_seq_num - số Sequence mong đợi tiếp theo)
+            ack_header = UDPCustomHeader(flags=1, ack_num=expected_seq_num)
             sock.sendto(ack_header.pack(), sender_addr)
-            print(f"[{role}] Sending ACK: {received_header.seq_num}")
+            print(f"[{role}] Sending ACK: {expected_seq_num}")
 
     print(f"[{role}] File received successfully!")
 
