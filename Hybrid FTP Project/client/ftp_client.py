@@ -5,7 +5,7 @@ import sys
 
 # Tìm thư mục cha (Root Folder) và thêm vào hệ thống tìm kiếm của Python
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from common.rdt_protocol import *
+from common.protocol_common import *
 
 class HybridFTPClient:
     def __init__(self, host=DEFAULT_HOST, port=TCP_CONTROL_PORT):

@@ -24,7 +24,7 @@
     <Compile Include="client\ftp_client.py" />
     <Compile Include="Hybrid_FTP_Project.py" />
     <Compile Include="server\ftp_server.py" />
-    <Compile Include="common\rdt_protocol.py" />
+    <Compile Include="common\protocol_common.py" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="client\client_storage\" />
