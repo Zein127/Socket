@@ -81,7 +81,21 @@ def calculate_checksum(data: bytes) -> int:
     return ~checksum & 0xffff
 
 
-def rdt_send(sock, file_path, dest_addr, role="SENDER"):
+def setup_udp_socket(sock):
+    """
+    # [FIX-WINERROR-10054] Cấu hình UDP Socket chống sập ứng dụng trên Windows:
+    # Phía nhận trả về ICMP Port Unreachable khi cổng UDP đóng.
+    # Windows Winsock mặc định ném ra exception [WinError 10054] ở lần recvfrom() kế tiếp.
+    # Thiết lập ioctl SIO_UDP_CONNRESET = False để báo OS bỏ qua gói ICMP này.
+    """
+    if hasattr(socket, "SIO_UDP_CONNRESET"):
+        try:
+            sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+        except Exception:
+            pass
+
+
+def rdt_send(sock, file_path, dest_addr, role="SENDER", abort_event=None):
     """
     ========================================================================================
     CƠ CHẾ RDT SENDER (BÊN GỬI UDP STOP-AND-WAIT):
@@ -98,13 +112,15 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
     5. Kết thúc file: Gửi gói tin điều khiển FIN (flags=2, payload_length=0) và chờ ACK FIN.
     ========================================================================================
     """
+    # [FIX-WINERROR-10054] Bật cấu hình chống sập UDP socket trên Windows
+    setup_udp_socket(sock)
+
     # 1. Kiểm tra xem file có tồn tại không
     if not os.path.exists(file_path):
         print(f"Lỗi: Không tìm thấy file {file_path}")
         return False
 
     # 2. BẬT ĐỒNG HỒ ĐẾM NGƯỢC TIMEOUT (2.0 giây)
-    # Nếu lệnh recvfrom() đứng đợi quá 2 giây không nhận được ACK, socket sẽ văng lỗi socket.timeout
     sock.settimeout(2.0)
 
     seq_num = 0 # Bắt đầu đánh số byte từ 0
@@ -112,6 +128,11 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
     # 3. Mở file ở chế độ đọc nhị phân (rb)
     with open(file_path, 'rb') as f:
         while True:
+            # [FIX-ISSUE-1-3] Kiểm tra cờ ngắt ABOR để hủy truyền file ngay lập tức
+            if abort_event and abort_event.is_set():
+                print(f"[{role}] Chuyển file bị hủy bởi cờ ABOR!")
+                return False
+
             chunk = f.read(1024)
 
             # Nếu không còn dữ liệu (đã đọc hết file) thì thoát vòng lặp gửi dữ liệu
@@ -131,6 +152,11 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
 
             # VÒNG LẶP STOP-AND-WAIT: Gửi gói và dừng chờ ACK
             while not ack_received:
+                # [FIX-ISSUE-1-3] Kiểm tra cờ ABOR trước mỗi lượt chờ ACK
+                if abort_event and abort_event.is_set():
+                    print(f"[{role}] Chuyển file bị hủy bởi cờ ABOR!")
+                    return False
+
                 try:
                     # Bóp cò: Bắn gói tin UDP sang địa chỉ nhận (dest_addr)
                     sock.sendto(packet, dest_addr)
@@ -154,19 +180,29 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
                 except socket.timeout:
                     # KÍCH HOẠT CƠ CHẾ LẶP TRUYỀN LẠI (RETRANSMISSION ON TIMEOUT)
                     print(f"[{role}] Timeout! Retransmit Seq: {seq_num}")
+                except OSError as e:
+                    # Socket bị đóng do lệnh ABOR -> đây là hành vi bình thường
+                    if abort_event and abort_event.is_set():
+                        print(f"[{role}] Transfer aborted by user.")
+                    else:
+                        print(f"[{role}] Socket closed or error during send: {e}")
+                    return False
             
             # [LƯU Ý LOGIC] CHỈ TĂNG seq_num SAU KHI ĐÃ XÁC NHẬN ACK THÀNH CÔNG CHO GÓI NÀY!
             seq_num += payload_len
 
     # === GIAO THỨC KẾT THÚC TRUYỀN (FIN HANDSHAKE) ===
     print(f"[{role}] Sending FIN...")
-    # Tính checksum cho payload rỗng b'' để bên nhận không bị lỗi checksum khi nhận FIN
     fin_checksum = calculate_checksum(b'')
     fin_header = UDPCustomHeader(flags=2, seq_num=seq_num, payload_length=0, checksum=fin_checksum)
     fin_packet = fin_header.pack()
     
     fin_ack_received = False
-    while not fin_ack_received:
+    fin_retries = 0
+    while not fin_ack_received and fin_retries < 5:
+        if abort_event and abort_event.is_set():
+            print(f"[{role}] ABOR detected during FIN handshake.")
+            return False
         try:
             sock.sendto(fin_packet, dest_addr)
             raw_ack, _ = sock.recvfrom(1024)
@@ -177,15 +213,20 @@ def rdt_send(sock, file_path, dest_addr, role="SENDER"):
                     print(f"[{role}] Receiving ACK for FIN. Transfer complete.")
                     fin_ack_received = True
         except socket.timeout:
-            print(f"[{role}] Timeout! Retransmit FIN...")
+            fin_retries += 1
+            print(f"[{role}] Timeout! Retransmit FIN ({fin_retries}/5)...")
+        except OSError:
+            return False
 
     print(f"[{role}] Transfer completed successfully!")
-    # Tắt timeout cho socket để không ảnh hưởng đến các thao tác về sau
-    sock.settimeout(None)
+    try:
+        sock.settimeout(None)
+    except OSError:
+        pass
     return True
 
 
-def rdt_receive(sock, save_path, append=False, role="RECEIVER"):
+def rdt_receive(sock, save_path, append=False, role="RECEIVER", abort_event=None):
     """
     ========================================================================================
     CƠ CHẾ RDT RECEIVER (BÊN NHẬN UDP STOP-AND-WAIT):
@@ -203,19 +244,38 @@ def rdt_receive(sock, save_path, append=False, role="RECEIVER"):
     3. Hỗ trợ 2 chế độ ghi file: `append=False` (ghi mới 'wb' cho STOR/RETR) và `append=True` (ghi nối 'ab' cho APPE).
     ========================================================================================
     """
+    # [FIX-WINERROR-10054] Gọi cấu hình vô hiệu hóa WinError 10054 trên Windows OS
+    setup_udp_socket(sock)
+    
+    # [FIX-ISSUE-1-3] Đặt timeout cho Socket Receiver (12.0 giây) để tránh timeout non khi sender đang retransmit trên mạng chậm
+    sock.settimeout(12.0)
+
     expected_seq_num = 0  # Luôn mong đợi byte 0 đầu tiên
     
     mode_str = 'ab' if append else 'wb'
     print(f"[{role}] Listening for file: {save_path} (mode: {mode_str})")
     
+    success = False
     # Mở file ở chế độ Ghi Nhị Phân (wb) hoặc Nối Nhị Phân (ab)
     with open(save_path, mode_str) as f:
         while True:
+            # [FIX-ISSUE-1-3] Kiểm tra cờ ngắt ABOR
+            if abort_event and abort_event.is_set():
+                print(f"[{role}] Nhận file bị hủy bởi cờ ABOR!")
+                break
+
             try:
                 # 1. BẮT GÓI TIN TỪ MẠNG 
                 raw_packet, sender_addr = sock.recvfrom(2048)
             except socket.timeout:
-                print(f"[{role}] Timeout. Closing receive channel.")
+                print(f"[{role}] Timeout waiting for data. Closing receive channel.")
+                break
+            except OSError as e:
+                # Socket bị đóng do lệnh ABOR -> đây là hành vi bình thường
+                if abort_event and abort_event.is_set():
+                    print(f"[{role}] Transfer aborted by user.")
+                else:
+                    print(f"[{role}] Socket closed or error during send: {e}")
                 break
             
             # Đảm bảo gói tin không bị vỡ và đủ chứa Header 15 bytes
@@ -240,7 +300,11 @@ def rdt_receive(sock, save_path, append=False, role="RECEIVER"):
                 print(f"[{role}] Receiving FIN. Sending final ACK...")
                 # Phản hồi ACK đáp lễ cho gói FIN
                 fin_ack = UDPCustomHeader(flags=1, ack_num=received_header.seq_num)
-                sock.sendto(fin_ack.pack(), sender_addr)
+                try:
+                    sock.sendto(fin_ack.pack(), sender_addr)
+                except OSError:
+                    pass
+                success = True
                 break  # Thoát vòng lặp, Python tự động đóng file
                 
             # --- CƠ CHẾ KIỂM SOÁT SEQUENCE VÀ GÓI TRÙNG LẶP ---
@@ -255,10 +319,24 @@ def rdt_receive(sock, save_path, append=False, role="RECEIVER"):
             
             # LUÔN PHẢI GỬI ACK TRẢ VỀ CHO BÊN GỬI (Gửi expected_seq_num - số Sequence mong đợi tiếp theo)
             ack_header = UDPCustomHeader(flags=1, ack_num=expected_seq_num)
-            sock.sendto(ack_header.pack(), sender_addr)
-            print(f"[{role}] Sending ACK: {expected_seq_num}")
+            try:
+                sock.sendto(ack_header.pack(), sender_addr)
+                print(f"[{role}] Sending ACK: {expected_seq_num}")
+            except OSError:
+                break
 
-    print(f"[{role}] File received successfully!")
+    if success:
+        print(f"[{role}] File received successfully!")
+        return True
+    else:
+        print(f"[{role}] File transfer failed or incomplete.")
+        if os.path.exists(save_path):
+            try:
+                os.remove(save_path)
+                print(f"[{role}] Deleted incomplete file: {save_path}")
+            except Exception as e:
+                print(f"[{role}] Error deleting incomplete file {save_path}: {e}")
+        return False
 
 
 def calculate_file_md5(file_path):

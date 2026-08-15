@@ -16,6 +16,20 @@ class HybridFTPClient:
         self.data_port = UDP_DATA_PORT
         self.data_connection_mode = None  # "ACTIVE" (PORT) hoặc "PASSIVE" (PASV)
 
+        # [FIX-ISSUE-1-3] Biến trạng thái quản lý truyền file và cờ ngắt ABOR ở phái Client
+        self.current_transfer_socket = None
+        self.current_transfer_abort_event = None
+        self.is_transferring = False
+
+        # Socket UDP mà Client sẽ bind vào port được chỉ định bởi lệnh PORT.
+        # Socket này phải giữ nguyên trong suốt phiên Active transfer.
+        self.active_udp_sock = None
+
+    def reset_data_channel(self):
+         self.data_ip = ""
+         self.data_port = 0
+         self.data_connection_mode = None
+
     def connect(self):
         """
         CƠ CHẾ TCP CLIENT CONNECT:
@@ -28,15 +42,17 @@ class HybridFTPClient:
         welcome_msg = self.tcp_sock.recv(1024).decode('utf-8').strip()
         print(f"[SERVER]: {welcome_msg}")
 
+    def refresh_prompt(self):
+        # [FIX-CLI-PROMPT] Redraw prompt sau khi worker hoàn tất.
+        print("\r\033[2KFTP> ", end="", flush=True)
+
     def start_cli(self):
         """Vòng lặp giao diện gõ lệnh (Command Line Interface)"""
         print("\n=== HYBRID FTP CLIENT (TCP CONTROL) ===")
         print("Hãy nhập câu lệnh FTP (VD: USER admin, PASS 123456, NOOP, QUIT)\n")
         
         while True:
-            # Bọc trong try...except để nếu Server đột ngột tắt, Client không bị crash
             try:
-                # Nhập lệnh từ bàn phím
                 user_input = input("FTP> ").strip()
                 if not user_input:
                     continue
@@ -44,68 +60,101 @@ class HybridFTPClient:
                 parts = user_input.split(" ", 1)
                 cmd = parts[0].upper()
                 arg = parts[1] if len(parts) > 1 else ""
+
+                # [FIX-ISSUE-1-3] Theo chuẩn RFC 959: Nếu đang truyền file, CHỈ cho phép gõ ABOR
+                if self.is_transferring and cmd != "ABOR":
+                    print("[!] File transfer in progress. Please wait or type 'ABOR' to cancel first.")
+                    continue
+
+                # [FIX-ISSUE-1-3] Xử lý lệnh ABOR ngắt truyền file
+                if cmd == "ABOR":
+                    formatted_cmd = user_input + "\r\n"
+                    self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
+
+                    if self.is_transferring and self.current_transfer_abort_event:
+                        print("[CLIENT] Đang gửi tín hiệu ngắt ABOR tới Server...")
+                        self.current_transfer_abort_event.set()
+                        if self.current_transfer_socket:
+                            try:
+                                self.current_transfer_socket.close()
+                            except OSError:
+                                pass
+
+                    response = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                    print(f"[SERVER]: {response}")
+                    continue
                 
                 # --- XỬ LÝ LỆNH ĐẶC BIỆT (Download/Upload truyền file dữ liệu qua UDP RDT) ---
                 if cmd == "RETR":
                     """
                     CƠ CHẾ CLIENT DOWNLOAD (RETR):
-                    1. Mở 1 Thread chạy ngầm `receive_file_udp_rdt()` để lắng nghe sẵn sàng nhận file qua UDP.
-                    2. Gửi lệnh TCP "RETR <filename>" sang Server.
-                    3. Đợi nhận phản hồi TCP 150 từ Server ("Opening Data Connection").
-                    4. Chờ Thread nhận UDP RDT chạy xong (join).
-                    5. Nhận phản hồi TCP 226 cuối cùng từ Server ("Transfer complete").
+                    1. Gửi lệnh RETR qua TCP.
+                    2. Nhận TCP 150.
+                    3. Chạy receive_file_udp_rdt hỗ trợ ABOR.
+                    4. Nhận TCP 226 và đối chiếu MD5 hash.
                     """
                     if not arg:
                         print("[LỖI] Cần chỉ định tên file cần tải: RETR <filename>")
                         continue
 
-                    # 1. Mở Thread nhận UDP ở Client trước khi gửi lệnh sang Server
-                    listen_port = self.data_port if self.data_port else UDP_DATA_PORT
-                    recv_thread = threading.Thread(target=self.receive_file_udp_rdt, args=(arg, listen_port))
-                    recv_thread.start()
+                    if self.data_connection_mode not in ["ACTIVE", "PASSIVE"]:
+                        print("[LỖI] Chưa thiết lập Data Mode. Hãy dùng PORT hoặc PASV trước RETR.")
+                        continue
 
-                    # 2. Gửi lệnh RETR qua TCP cho Server
                     formatted_cmd = user_input + "\r\n"
                     self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
 
-                    # 3. Nhận phản hồi TCP mã 150 "Opening Data Connection"
                     resp1 = self.tcp_sock.recv(4096).decode('utf-8').strip()
                     print(f"[SERVER]: {resp1}")
 
                     if resp1.startswith("150"):
-                        # 4. Chờ thread nhận UDP chạy hoàn tất
-                        recv_thread.join()
-                        # 5. Nhận phản hồi TCP mã 226 "Transfer complete"
-                        resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
-                        print(f"[SERVER]: {resp2}")
-                    else:
-                        recv_thread.join()
+                        abort_evt = threading.Event()
+                        self.current_transfer_abort_event = abort_evt
+                        self.is_transferring = True
 
-                    local_hash = calculate_file_md5(arg)
-                    print(f"[*] Mã MD5 Local : {local_hash}")
+                        success = [False]
+                        def worker():
+                            success[0] = self.receive_file_udp_rdt(arg, self.data_ip, self.data_port, abort_event=abort_evt)
+                            self.is_transferring = False
+                                                   
+                            if not abort_evt.is_set():
+                                resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                                print(f"[SERVER]: {resp2}")
 
-                    # 3. Gửi lệnh yêu cầu Server cung cấp mã Hash gốc
-                    self.tcp_sock.sendall(f"HASH {arg}\r\n".encode('utf-8'))
+                                if success[0] and os.path.exists(arg):
+                                    local_hash = calculate_file_md5(arg)
+                                    print(f"[*] Mã MD5 Local : {local_hash}")
 
-                    response = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                                    if resp2.startswith("226") and "MD5 " in resp2:
+                                        server_hash = resp2.split("MD5 ", 1)[1].strip()
+                                        print(f"[*] Mã MD5 Server: {server_hash}")
 
-                    if response.startswith("213"):
-                        server_hash = response.split(" ")[1]
-                        print(f"[*] Mã MD5 Server: {server_hash}")
-                        if local_hash == server_hash:
-                            print("[*] File đã được xác minh thành công (MD5 khớp).")
-                        else:
-                            print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
+                                        if local_hash == server_hash:
+                                            print("[*] File đã được xác minh thành công (MD5 khớp).")
+                                        else:
+                                            print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
+                                    else:
+                                        print("[!] Server không trả MD5 trong response 226.")
+                            else:
+                                print("[CLIENT] Tải file bị hủy bởi người dùng (ABORTED).")
+                                if os.path.exists(arg):
+                                    try:
+                                        os.remove(arg)
+                                        print(f"[CLIENT] Đã xóa file tải dang dở do ABOR: {arg}")
+                                    except Exception:
+                                        pass
+                            self.refresh_prompt()
+                        t = threading.Thread(target=worker, daemon=True)
+                        t.start()
                     continue
 
                 elif cmd in ["STOR", "APPE"]:
                     """
                     CƠ CHẾ CLIENT UPLOAD / APPEND (STOR / APPE):
-                    1. Kiểm tra file local tồn tại.
-                    2. Gửi lệnh TCP "STOR <filename>" hoặc "APPE <filename>" sang Server.
-                    3. Nhận phản hồi TCP mã 150 từ Server báo sẵn sàng nhận.
-                    4. Client gọi `send_file_udp_rdt()` để đẩy các khối dữ liệu qua UDP RDT Stop-and-Wait sang Server.
-                    5. Nhận phản hồi TCP mã 226 xác nhận hoàn tất từ Server.
+                    1. Gửi lệnh STOR/APPE qua TCP.
+                    2. Nhận TCP 150.
+                    3. Đẩy file qua send_file_udp_rdt hỗ trợ ABOR.
+                    4. Nhận TCP 226 và kiểm tra MD5.
                     """
                     if not arg:
                         print(f"[LỖI] Cần chỉ định tên file: {cmd} <filename>")
@@ -113,86 +162,284 @@ class HybridFTPClient:
                     if not os.path.exists(arg):
                         print(f"[LỖI] File '{arg}' không tồn tại ở thư mục client.")
                         continue
+                    # [FIX-PHASE-5] Bắt buộc phải chọn data mode trước khi STOR/APPE.
+                    # Sau mỗi transfer, _reset_data_channel() đưa mode về None.
+                    if self.data_connection_mode not in ["ACTIVE", "PASSIVE"]:
+                        print(f"[LỖI] Chưa thiết lập Data Mode. Hãy dùng PORT hoặc PASV trước {cmd}.")
+                        continue
 
-                    # 1. Gửi lệnh TCP
                     formatted_cmd = user_input + "\r\n"
                     self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
 
-                    # 2. Nhận TCP 150
                     resp1 = self.tcp_sock.recv(4096).decode('utf-8').strip()
                     print(f"[SERVER]: {resp1}")
 
                     if resp1.startswith("150"):
-                        # 3. Đẩy dữ liệu qua UDP RDT
-                        # Active Mode: PORT chỉ định IP:Port CLIENT lắng nghe (dùng cho RETR)
-                        #   → STOR phải gửi tới SERVER IP ở port mặc định
-                        # Passive Mode: PASV chỉ định IP:Port SERVER lắng nghe
-                        #   → STOR gửi tới data_ip:data_port (IP:Port server)
                         if self.data_connection_mode == "ACTIVE":
-                            target_host = self.host
-                            target_p = UDP_DATA_PORT
+                            # ==========================================================
+                            # [PHASE 5 - ACTIVE STOR]
+                            # Server vừa bind một UDP port random và trả endpoint trong
+                            # response 150, ví dụ:
+                            # 150 Opening Data Connection for STOR; Server UDP endpoint 127.0.0.1:54321.
+                            #
+                            # Client phải lấy port này để gửi RDT tới Server.
+                            # KHÔNG dùng UDP_DATA_PORT ở Active Mode.
+                            # ==========================================================
+                            try:
+                                end_point = resp1.split("Server UDP endpoint ", 1)[1].rstrip(".")
+                                target_host, target_p = end_point.rsplit(":", 1)
+                                target_p = int(target_p)
+                            except (IndexError, ValueError):
+                                print("[LỖI CLIENT] Không lấy được UDP endpoint của Server từ response 150.")
+                                continue
                         else:
                             target_host = self.data_ip if self.data_ip else self.host
                             target_p = self.data_port if self.data_port else UDP_DATA_PORT
+                        
                         print(f"[CLIENT UDP] Đang đẩy file '{arg}' tới Server {target_host}:{target_p}...")
-                        self.send_file_udp_rdt(arg, target_host, target_p)
+                        
+                        abort_evt = threading.Event()
+                        self.current_transfer_abort_event = abort_evt
+                        self.is_transferring = True
 
-                        # 4. Nhận TCP 226
-                        resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
-                        print(f"[SERVER]: {resp2}")
+                        success = [False]
+                        def worker():
+                            success[0] = self.send_file_udp_rdt(arg, target_host, target_p, abort_event=abort_evt)
+                            self.is_transferring = False
 
-                        # 5. Kiểm tra toàn vẹn file bằng MD5
-                        local_hash = calculate_file_md5(arg)
-                        print(f"[*] Mã MD5 Local : {local_hash}")
+                            if not abort_evt.is_set():
+                                resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                                print(f"[SERVER]: {resp2}")
 
-                        # Gửi lệnh HASH qua TCP yêu cầu Server trả về hash file vừa nhận
-                        self.tcp_sock.sendall(f"HASH {arg}\r\n".encode('utf-8'))
-                        hash_response = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                                if success[0]:
 
-                        if hash_response.startswith("213"):
-                            server_hash = hash_response.split(" ")[1]
-                            print(f"[*] Mã MD5 Server: {server_hash}")
-                            if local_hash == server_hash:
-                                print("[*] File đã được xác minh thành công (MD5 khớp).")
+                                    if resp2.startswith("226") and "MD5 " in resp2:
+                                        server_hash = resp2.split("MD5 ", 1)[1].strip()
+                                        print(f"[*] Mã MD5 Server: {server_hash}")
+
+                                        if cmd == "STOR":
+                                            # STOR: Local và Server phải giống hoàn toàn.
+                                            local_hash = calculate_file_md5(arg)
+                                            print(f"[*] Mã MD5 Local : {local_hash}")
+
+                                            if local_hash == server_hash:
+                                                print("[*] File đã được xác minh thành công (MD5 khớp).")
+                                            else:
+                                                print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
+
+                                        elif cmd == "APPE":
+                                            # APPE: Server = file cũ + file local.
+                                            # Không thể so MD5 local với MD5 server.
+                                            print("[*] APPE hoàn tất.")
+                                            print("[*] MD5 Server sau khi append:", server_hash)
+                                            print("[*] Không so sánh với MD5 Local vì APPE đã nối dữ liệu.")
+                                    else:
+                                        print("[!] Server không trả MD5 trong response 226.")
                             else:
-                                print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
-                        else:
-                            print(f"[SERVER]: {hash_response}")
+                                print("[CLIENT] Tải lên file bị hủy bởi người dùng (ABORTED).")
+                            self.refresh_prompt()
+                        t = threading.Thread(target=worker)
+                        t.start()
                     continue
 
                 elif cmd == "STOU":
                     """
                     CƠ CHẾ CLIENT STORE UNIQUE (STOU):
-                    - Gửi lệnh STOU qua TCP sang Server.
-                    - Server phản hồi mã 150 kèm theo tên file độc nhất tự sinh.
-                    - Client đẩy nội dung file local qua UDP RDT sang Server.
+                    - Đẩy file local qua UDP RDT sang Server.
                     """
                     filename = arg if arg else "sample.txt"
                     if not os.path.exists(filename):
                         print(f"[LỖI] File '{filename}' không tồn tại ở local để tải lên bằng STOU.")
                         continue
 
-                    # 1. Gửi lệnh STOU qua TCP
+                    if self.data_connection_mode not in ["ACTIVE", "PASSIVE"]:
+                        print("[LỖI] Chưa thiết lập Data Mode. Hãy dùng PORT hoặc PASV trước STOU.")
+                        continue
+
                     formatted_cmd = user_input + "\r\n"
                     self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
 
-                    # 2. Nhận TCP 150 (chứa tên file ngẫu nhiên Server báo về)
                     resp1 = self.tcp_sock.recv(4096).decode('utf-8').strip()
                     print(f"[SERVER]: {resp1}")
 
                     if resp1.startswith("150"):
-                        # 3. Đẩy dữ liệu file qua UDP RDT
-                        target_host = self.data_ip if self.data_ip else self.host
-                        target_p = self.data_port if self.data_port else UDP_DATA_PORT
+                        if self.data_connection_mode == "ACTIVE":
+                            try:
+                                end_point = resp1.split("Server UDP endpoint ", 1)[1].rstrip(".")
+                                target_host, target_p = end_point.rsplit(":", 1)
+                                target_p = int(target_p)
+                            except (IndexError, ValueError):
+                                print("[LỖI CLIENT] Không lấy được UDP endpoint của Server từ response 150.")
+                                continue
+                        else:
+                            target_host = self.data_ip if self.data_ip else self.host
+                            target_p = self.data_port if self.data_port else UDP_DATA_PORT
                         print(f"[CLIENT UDP] Đang đẩy file '{filename}' tới Server {target_host}:{target_p}...")
-                        self.send_file_udp_rdt(filename, target_host, target_p)
+                        
+                        abort_evt = threading.Event()
+                        self.current_transfer_abort_event = abort_evt
+                        self.is_transferring = True
 
-                        # 4. Nhận TCP 226
-                        resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
-                        print(f"[SERVER]: {resp2}")
+                        success = [False]
+                        def worker():
+                            success[0] = self.send_file_udp_rdt(filename, target_host, target_p, abort_event=abort_evt)
+                            self.is_transferring = False
+
+                            if not abort_evt.is_set():
+                                resp2 = self.tcp_sock.recv(4096).decode('utf-8').strip()
+                                print(f"[SERVER]: {resp2}")
+
+                                if success[0]:
+                                    # ==========================================================
+                                    # [PHASE 4 - FIX HASH]
+                                    # Server đã gắn MD5 vào response 226.
+                                    # Không cần gửi HASH lần thứ hai.
+                                    # ==========================================================
+                                    if resp2.startswith("226") and "MD5 " in resp2:
+                                        server_hash = resp2.split("MD5 ", 1)[1].strip()
+                                        print(f"[*] Mã MD5 Server: {server_hash}")
+
+                                        local_hash = calculate_file_md5(filename)
+                                        print(f"[*] Mã MD5 Local : {local_hash}")
+
+                                        if local_hash == server_hash:
+                                            print("[*] File STOU đã được xác minh thành công (MD5 khớp).")
+                                        else:
+                                            print("[!] Cảnh báo: MD5 không khớp - file có thể bị sửa đổi.")
+
+                                    else:
+                                        print("[!] Server không trả MD5 trong response 226.")
+                            else:
+                                print("[CLIENT] Tải lên file bị hủy bởi người dùng (ABORTED).")
+                            self.refresh_prompt()
+                        t = threading.Thread(target=worker)
+                        t.start()
+
                     continue
-                
-                # --- CÁC LỆNH BÌNH THƯỜNG KHÁC (USER, PASS, PASV, PORT, NOOP, QUIT, PWD,...) ---
+
+                elif cmd == "PORT":
+                    # ==========================================================
+                    # [PHASE 5 - ACTIVE MODE]
+                    # PORT <h1,h2,h3,h4,p1,p2>
+                    #
+                    # Flow:
+                    # 1. Parse IP + port do USER nhập.
+                    # 2. Client bind UDP socket vào đúng IP:PORT đó.
+                    # 3. Bind thành công mới gửi PORT qua TCP cho Server (CHỈ GỬI 1 LẦN).
+                    # 4. Server trả 200 -> Active Mode sẵn sàng.
+                    # ==========================================================
+                    try:
+                        port_parts = arg.split(",")
+
+                        if len(port_parts) != 6:
+                            print("[CLIENT LOG] Syntax: PORT <h1,h2,h3,h4,p1,p2>")
+                            continue
+
+                        # --------------------------------------------------
+                        # [PHASE 5] Parse IP
+                        # --------------------------------------------------
+                        ip_parts = [int(x) for x in port_parts[:4]]
+
+                        if any(x < 0 or x > 255 for x in ip_parts):
+                            raise ValueError("IP không hợp lệ.")
+
+                        client_ip = ".".join(map(str, ip_parts))
+
+                        # --------------------------------------------------
+                        # [PHASE 5] Parse p1,p2 -> UDP port
+                        #
+                        # port = p1 * 256 + p2
+                        # --------------------------------------------------
+                        p1 = int(port_parts[4])
+                        p2 = int(port_parts[5])
+
+                        if not (0 <= p1 <= 255 and 0 <= p2 <= 255):
+                            raise ValueError("p1 và p2 phải nằm trong khoảng 0-255.")
+
+                        client_port = p1 * 256 + p2
+
+                        if client_port <= 0 or client_port > 65535:
+                            raise ValueError("UDP port không hợp lệ.")
+
+                        # --------------------------------------------------
+                        # [PHASE 5] Đóng socket Active cũ nếu có
+                        # --------------------------------------------------
+                        if self.active_udp_sock is not None:
+                            try:
+                                self.active_udp_sock.close()
+                            except OSError:
+                                pass
+
+                            self.active_udp_sock = None
+
+                        # --------------------------------------------------
+                        # [PHASE 5 - QUAN TRỌNG]
+                        # Client bind socket TRƯỚC khi báo PORT cho Server.
+                        # --------------------------------------------------
+                        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        udp_sock.bind((client_ip, client_port))
+
+                        # Chỉ lưu socket sau khi bind thành công
+                        self.active_udp_sock = udp_sock
+
+                        print(f"[CLIENT LOG] Active UDP socket đã bind tại {client_ip}:{client_port}")
+
+                        # --------------------------------------------------
+                        # [PHASE 5]
+                        # Gửi đúng PORT mà user đã nhập cho Server (DUY NHẤT 1 LẦN).
+                        # --------------------------------------------------
+                        formatted_cmd = user_input + "\r\n"
+                        self.tcp_sock.sendall(formatted_cmd.encode("utf-8"))
+
+                        response = self.tcp_sock.recv(4096).decode("utf-8").strip()
+                        print(f"[SERVER]: {response}")
+
+                        if response.startswith("200"):
+                            # Server đã chấp nhận endpoint Active
+                            self.data_ip = client_ip
+                            self.data_port = client_port
+                            self.data_connection_mode = "ACTIVE"
+
+                            print(f"[CLIENT LOG] Active Mode: {client_ip}:{client_port}")
+
+                        else:
+                            # Server không chấp nhận PORT -> hủy socket vừa bind
+                            try:
+                                self.active_udp_sock.close()
+                            except OSError:
+                                pass
+
+                            self.active_udp_sock = None
+                            self.reset_data_channel()
+
+                    except ValueError as e:
+                        print(f"[CLIENT LOG LỖI PORT] {e}")
+
+                        if self.active_udp_sock is not None:
+                            try:
+                                self.active_udp_sock.close()
+                            except OSError:
+                                pass
+
+                        self.active_udp_sock = None
+                        self.reset_data_channel()
+
+                    except OSError as e:
+                        print(f"[CLIENT LOG LỖI BIND UDP] {e}")
+
+                        if self.active_udp_sock is not None:
+                            try:
+                                self.active_udp_sock.close()
+                            except OSError:
+                                pass
+
+                        self.active_udp_sock = None
+                        self.reset_data_channel()
+
+                    continue
+
+                # --- CÁC LỆNH BÌNH THƯỜNG KHÁC (USER, PASS, PASV, NOOP, QUIT, PWD,...) ---
                 formatted_cmd = user_input + "\r\n"
                 self.tcp_sock.sendall(formatted_cmd.encode('utf-8'))
                 
@@ -202,14 +449,8 @@ class HybridFTPClient:
                     break
                     
                 print(f"[SERVER]: {response}")
-
-                # --- BÓC TÁCH IP & CỔNG DỮ LIỆU TỰ ĐỘNG KHI GÕ PASV HOẶC PORT ---
+                # --- BÓC TÁCH IP & CỔNG DỮ LIỆU TỰ ĐỘNG KHI GÕ PASV ---
                 if cmd == "PASV" and response.startswith("227"):
-                    """
-                    TỰ ĐỘNG BÓC TÁCH PORT DỮ LIỆU TỪ PASV:
-                    Khi Server trả về: 227 Entering Passive Mode (127,0,0,1,39,16)
-                    Client tự bóc 127.0.0.1 và tính Port = 39*256 + 16 = 10000 để gửi file UDP sau đó.
-                    """
                     try:
                         pasv_str = response[response.find("(")+1 : response.find(")")]
                         pasv_parts = pasv_str.split(",")
@@ -220,23 +461,8 @@ class HybridFTPClient:
                             print(f"[CLIENT LOG] Đã lưu thông tin Kênh Passive Data Target: {self.data_ip}:{self.data_port}")
                     except Exception as e:
                         print(f"[CLIENT LOG LỖI PARSE PASV] {e}")
+                    continue
 
-                elif cmd == "PORT" and response.startswith("200"):
-                    """
-                    TỰ ĐỘNG BÓC TÁCH PORT DỮ LIỆU TỪ PORT:
-                    Lưu thông tin cổng dữ liệu Active Mode khi người dùng gõ lệnh PORT.
-                    """
-                    try:
-                        port_parts = arg.split(",")
-                        if len(port_parts) == 6:
-                            self.data_ip = f"{port_parts[0]}.{port_parts[1]}.{port_parts[2]}.{port_parts[3]}"
-                            self.data_port = int(port_parts[4]) * 256 + int(port_parts[5])
-                            self.data_connection_mode = "ACTIVE"
-                            print(f"[CLIENT LOG] Đã lưu thông tin Kênh Active Data Target: {self.data_ip}:{self.data_port}")
-                    except Exception as e:
-                        print(f"[CLIENT LOG LỖI PARSE PORT] {e}")
-
-                # BƯỚC 5: Nếu người dùng gõ QUIT và Server đã chào tạm biệt (Mã 221), ta thoát vòng lặp
                 if cmd == "QUIT":
                     print("Đã ngắt kết nối khỏi Server an toàn.")
                     break
@@ -245,32 +471,117 @@ class HybridFTPClient:
                 print(f"[LỖI] Mất kết nối tới Server: {e}")
                 break
                 
-        # BƯỚC 6: Đóng Socket an toàn khi thoát khỏi vòng lặp
         if self.tcp_sock:
             self.tcp_sock.close()
 
     # ==========================================================
-    # KHUNG RDT UDP DÀNH CHO THÀNH VIÊN B (Giống hệt bên Server)
+    # KHUNG RDT UDP DÀNH CHO CLIENT (Hỗ trợ cờ ngắt abort_event)
     # ==========================================================
-    def receive_file_udp_rdt(self, save_filename, listen_port=UDP_DATA_PORT):
-        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            udp_sock.bind(("", listen_port))
-            rdt_receive(udp_sock, save_filename, role="CLIENT")
-        except Exception as e:
-            print(f"[LỖI CLIENT UDP RECEIVE] {e}")
-        finally:
-            udp_sock.close()
+    def receive_file_udp_rdt(self, save_filename, server_ip, server_port, abort_event=None):
+        # ==========================================================
+        # [PHASE 5 - ACTIVE/PASSIVE]
+        # RETR:
+        # - ACTIVE: dùng chính socket đã bind bởi PORT
+        # - PASSIVE: tạo socket random như cơ chế hiện tại
+        # ==========================================================
+        if self.data_connection_mode == "ACTIVE":
+            udp_sock = self.active_udp_sock
 
-    def send_file_udp_rdt(self, filename, target_ip, target_port):
-        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            rdt_send(udp_sock, filename, (target_ip, target_port), role="CLIENT")
-        except Exception as e:
-            print(f"[LỖI CLIENT UDP SEND] {e}")
-        finally:
-            udp_sock.close()
+            if udp_sock is None:
+                print("[LỖI CLIENT UDP RECEIVE] Active UDP socket chưa được bind.")
+                return False
+
+            self.current_transfer_socket = udp_sock
+
+            try:
+                print(f"[CLIENT UDP] RETR Active đang nhận tại {self.host}:{self.data_port}")
+                return rdt_receive(udp_sock, save_filename, role="CLIENT", abort_event=abort_event)
+            except Exception as e:
+                print(f"[LỖI CLIENT UDP RECEIVE - ACTIVE] {e}")
+                return False
+            finally:
+                self.current_transfer_socket = None
+
+        else:
+            # ======================================================
+            # [GIỮ NGUYÊN PASSIVE MODE]
+            # Client tự bind một UDP port random để nhận RETR.
+            # Không đụng vào active_udp_sock.
+            # ======================================================
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.current_transfer_socket = udp_sock
+
+            try:
+                udp_sock.bind(("", 0))
+                client_port = udp_sock.getsockname()[1]
+                print(f"[CLIENT UDP] RETR Passive đang nhận tại {self.host}:{client_port}")
+
+                udp_sock.sendto(b"RDT-RETR-HELLO", (server_ip, server_port))
+
+                return rdt_receive(udp_sock, save_filename, role="CLIENT", abort_event=abort_event)
+
+            except Exception as e:
+                print(f"[LỖI CLIENT UDP RECEIVE - PASSIVE] {e}")
+                return False
+
+            finally:
+                try:
+                    udp_sock.close()
+                except OSError:
+                    pass
+
+                self.current_transfer_socket = None
+
+    def send_file_udp_rdt(self, filename, target_ip, target_port, abort_event=None):
+        # ==========================================================
+        # [PHASE 5 - ACTIVE/PASSIVE]
+        # Upload:
+        # - ACTIVE: dùng socket đã bind bởi PORT
+        # - PASSIVE: tạo UDP socket riêng như trước
+        # ==========================================================
+        if self.data_connection_mode == "ACTIVE":
+            udp_sock = self.active_udp_sock
+
+            if udp_sock is None:
+                print("[LỖI CLIENT UDP SEND] Active UDP socket chưa được bind.")
+                return False
+
+            self.current_transfer_socket = udp_sock
+
+            try:
+                print(f"[CLIENT UDP] Active đang gửi từ {self.host}:{self.data_port} tới {target_ip}:{target_port}")
+                return rdt_send(udp_sock, filename, (target_ip, target_port), role="CLIENT", abort_event=abort_event)
+
+            except Exception as e:
+                print(f"[LỖI CLIENT UDP SEND - ACTIVE] {e}")
+                return False
+
+            finally:
+                self.current_transfer_socket = None
+
+        else:
+            # ======================================================
+            # [GIỮ NGUYÊN PASSIVE MODE]
+            # Client tạo UDP socket riêng để gửi tới UDP port Server.
+            # ======================================================
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.current_transfer_socket = udp_sock
+
+            try:
+                return rdt_send(udp_sock, filename, (target_ip, target_port), role="CLIENT", abort_event=abort_event)
+
+            except Exception as e:
+                print(f"[LỖI CLIENT UDP SEND - PASSIVE] {e}")
+                return False
+
+            finally:
+                try:
+                    udp_sock.close()
+                except OSError:
+                    pass
+
+                self.current_transfer_socket = None
 
 if __name__ == "__main__":
     # Tự động chuyển thư mục làm việc của Client về client_storage
