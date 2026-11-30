@@ -222,3 +222,12 @@ __marimo__/
 *.vsidx
 *.suo
 *.user
+
+# Temporary Office lock files
+~$*
+
+# Large media files
+*.mp4
+*.mkv
+*.avi
+*.mov
